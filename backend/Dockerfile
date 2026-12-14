@@ -23,7 +23,7 @@
 # ---------------------------------------------------------------------------------------------------
 # Stage 1: build the jar and extract its layers
 # ---------------------------------------------------------------------------------------------------
-FROM eclipse-temurin:21.0.13.1_2-jdk-noble@sha256:4dea56dcfa1a89832caf1ffe082c49b3878388df3ce97b7f0a49f9c4372b718c AS build
+FROM eclipse-temurin:24.0.2_12-jdk-noble@sha256:dacac8e9a0df0d2bd24e702b4431132875c249930b70555ebd7ca285b5bee684 AS build
 WORKDIR /workspace
 
 # Wrapper and pom first: this layer and the dependency download only rerun when they change.
@@ -47,7 +47,7 @@ RUN --mount=type=cache,target=/root/.m2 \
 # The stock Temurin JRE image leaves out jdk.random, which RandomGenerator.getDefault() (used by the
 # provisioning RetryPolicy) needs. This runtime is the stock JRE module set plus jdk.random, minus the
 # remote debugger agent. It does not depend on the build stage, so code changes never rerun it.
-FROM eclipse-temurin:21.0.13.1_2-jdk-noble@sha256:4dea56dcfa1a89832caf1ffe082c49b3878388df3ce97b7f0a49f9c4372b718c AS jre
+FROM eclipse-temurin:24.0.2_12-jdk-noble@sha256:dacac8e9a0df0d2bd24e702b4431132875c249930b70555ebd7ca285b5bee684 AS jre
 RUN jlink \
       --add-modules java.se,jdk.random,jdk.unsupported,jdk.crypto.ec,jdk.crypto.cryptoki,jdk.charsets,jdk.localedata,jdk.zipfs,jdk.naming.dns,jdk.net,jdk.security.auth,jdk.security.jgss,jdk.management,jdk.management.agent,jdk.management.jfr,jdk.jfr,jdk.httpserver,jdk.nio.mapmode \
       --strip-debug \
