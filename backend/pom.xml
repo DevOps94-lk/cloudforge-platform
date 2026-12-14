@@ -5,7 +5,7 @@
 	<parent>
 		<groupId>org.springframework.boot</groupId>
 		<artifactId>spring-boot-starter-parent</artifactId>
-		<version>4.1.2</version>
+		<version>4.2.0</version>
 		<relativePath/> <!-- lookup parent from repository -->
 	</parent>
 	<groupId>com.cloudforge</groupId>
@@ -16,10 +16,10 @@
 	<properties>
 		<java.version>21</java.version>
 		<!-- Not managed by Spring Boot. 3.1.x is the springdoc line for Spring Boot 4.x. -->
-		<springdoc.version>3.2.0</springdoc.version>
+		<springdoc.version>3.2.1</springdoc.version>
 		<!-- Cloud provider SDKs (not managed by Spring Boot); see docs/architecture/provisioning-design.md. -->
-		<aws-sdk.version>2.59.3</aws-sdk.version>
-		<google-cloud-resourcemanager.version>1.105.0</google-cloud-resourcemanager.version>
+		<aws-sdk.version>2.60.2</aws-sdk.version>
+		<google-cloud-resourcemanager.version>1.106.0</google-cloud-resourcemanager.version>
 		<kubernetes-client.version>27.0.1</kubernetes-client.version>
 		<!-- Transitive through kubernetes client-java (27.x ships 1.84: CVE-2026-8763, CVE-2026-13506).
 		     Remove this override once the Kubernetes client brings 1.85 or newer itself (client-java 28.x). -->
