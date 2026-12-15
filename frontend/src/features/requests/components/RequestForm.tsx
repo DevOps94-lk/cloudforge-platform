@@ -62,7 +62,7 @@ export function RequestForm({ type, initialValues, leadingSteps = [], onBackToLe
         environment: z
           .string()
           .refine((value) => allowed.includes(value), {
-            message: allowed.length > 0 ? "Choose an environment." : "This resource type can't be requested in any environment right now.",
+            error: allowed.length > 0 ? "Choose an environment." : "This resource type can't be requested in any environment right now.",
           }),
         spec: specSchema(type.code, policyFor(values.environment)),
         justification: justificationSchema,

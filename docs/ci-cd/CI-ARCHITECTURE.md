@@ -269,7 +269,7 @@ No `continue-on-error` is used anywhere.
 `scorecard.yml`, Mondays 05:29 UTC and whenever branch protection changes: **OpenSSF Scorecard** checks the
 repository's supply-chain practices (pinned dependencies, token permissions, branch protection, dangerous
 workflow patterns, signed releases, and more), uploads each weakness to Code scanning (tool "Scorecard") and
-publishes the score at `https://scorecard.dev/viewer/?uri=github.com/0019-KDU/CloudForge`. Advisory: some checks
+publishes the score at `https://scorecard.dev/viewer/?uri=github.com/DevOps94-lk/cloudforge-platform`. Advisory: some checks
 (Code-Review with one maintainer, Fuzzing, CII badge) can't score well for a solo project and are accepted.
 
 ## 6. Action and image pinning
@@ -374,7 +374,7 @@ Recommended once there are more contributors:
 - `pull_request` (not `pull_request_target`): fork PRs run with a read-only token and no secrets.
 - The test and scan jobs have no cloud access at all: tests use Testcontainers and scripted provider fakes.
 - The deploy job assumes an IAM role through OIDC. The role trusts only this repository *and* the matching
-  GitHub environment (`repo:0019-KDU/CloudForge:environment:<env>`), so it gets AWS credentials only after
+  GitHub environment (`repo:DevOps94-lk@207823658/cloudforge-platform@1496546530:environment:<env>`), so it gets AWS credentials only after
   that environment's protection rules (e.g. production's required reviewer) have passed. Its permissions:
   push/pull the two ECR repositories, register task definitions, update its own two ECS services. GCP and
   Kubernetes credentials don't exist in CI.

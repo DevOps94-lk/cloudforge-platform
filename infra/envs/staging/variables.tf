@@ -4,8 +4,9 @@ variable "region" {
 }
 
 variable "github_repository" {
-  type    = string
-  default = "0019-KDU/CloudForge"
+  description = "Repository allowed to deploy, as owner@owner-id/repo@repo-id (GitHub's immutable OIDC subject)."
+  type        = string
+  default     = "DevOps94-lk@207823658/cloudforge-platform@1496546530"
 }
 
 variable "image_tag" {

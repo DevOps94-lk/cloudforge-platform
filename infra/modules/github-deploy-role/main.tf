@@ -1,7 +1,10 @@
 # IAM role that a GitHub Actions deployment job assumes through OIDC: short-lived credentials, no
 # access keys stored in GitHub.
 #
-# Trust is scoped to ONE repository AND one GitHub environment (repo:<owner>/<repo>:environment:<env>).
+# Trust is scoped to ONE repository AND one GitHub environment
+# (repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:<env>). GitHub uses this ID-based subject for
+# repositories created, renamed or transferred after 15 July 2026, so a deleted and re-registered
+# owner or repository name can't assume the role.
 # A job only gets that subject when it declares `environment: <env>`, so the environment's
 # protection rules (required reviewers, branch restrictions) run before AWS credentials exist.
 # Trusting a whole organisation or every branch is the documented failure mode this avoids.

@@ -75,10 +75,10 @@ function positiveDecimal(label: string, max: number | undefined) {
     .string()
     .trim()
     .min(1, `Enter the ${label}.`)
-    .refine((value) => /^\d+(\.\d+)?$/.test(value) && Number(value) > 0, { message: "Enter a number greater than zero." })
-    .refine((value) => decimalPlaces(value) <= 3, { message: "Use at most 3 decimal places." })
+    .refine((value) => /^\d+(\.\d+)?$/.test(value) && Number(value) > 0, { error: "Enter a number greater than zero." })
+    .refine((value) => decimalPlaces(value) <= 3, { error: "Use at most 3 decimal places." })
     .refine((value) => max === undefined || Number(value) <= max, {
-      message: `The policy allows at most ${String(max)}.`,
+      error: `The policy allows at most ${String(max)}.`,
     });
 }
 
@@ -121,18 +121,18 @@ const definitions: Record<ResourceTypeCode, TypeDefinition> = {
           .string()
           .trim()
           .regex(EMAIL, "Enter a valid email address.")
-          .refine((v) => v.length >= 6 && v.length <= 64, { message: "Use 6–64 characters." })
+          .refine((v) => v.length >= 6 && v.length <= 64, { error: "Use 6–64 characters." })
           .refine(
             (v) =>
               c.allowedEmailDomains.length === 0 ||
               c.allowedEmailDomains.includes(v.slice(v.indexOf("@") + 1).toLowerCase()),
-            { message: "Use one of the approved email domains." },
+            { error: "Use one of the approved email domains." },
           ),
         organizationalUnitId: z
           .string()
           .min(1, "Choose an organizational unit.")
           .regex(OU_ID, "Not a valid organizational unit ID.")
-          .refine((v) => c.allowedOrganizationalUnitIds.includes(v), { message: "Choose an approved organizational unit." }),
+          .refine((v) => c.allowedOrganizationalUnitIds.includes(v), { error: "Choose an approved organizational unit." }),
       }),
     toSpec: (v) => ({
       accountName: v.accountName?.trim(),
@@ -168,18 +168,18 @@ const definitions: Record<ResourceTypeCode, TypeDefinition> = {
           .string()
           .trim()
           .regex(GCP_PROJECT_ID, "Use 6–30 lowercase letters, digits and hyphens, starting with a letter and not ending with a hyphen.")
-          .refine((v) => !v.includes("google"), { message: "Must not contain the reserved word “google”." }),
+          .refine((v) => !v.includes("google"), { error: "Must not contain the reserved word “google”." }),
         displayName: z
           .string()
           .trim()
           .refine((v) => v === "" || GCP_DISPLAY_NAME.test(v), {
-            message: "Use 4–30 letters, digits, spaces, hyphens, apostrophes or exclamation points.",
+            error: "Use 4–30 letters, digits, spaces, hyphens, apostrophes or exclamation points.",
           }),
         folderId: z
           .string()
           .min(1, "Choose a folder.")
           .regex(FOLDER_ID, "Not a valid folder ID.")
-          .refine((v) => c.allowedFolderIds.includes(v), { message: "Choose an approved folder." }),
+          .refine((v) => c.allowedFolderIds.includes(v), { error: "Choose an approved folder." }),
       }),
     toSpec: (v) => {
       const displayName = v.displayName?.trim();
@@ -207,7 +207,7 @@ const definitions: Record<ResourceTypeCode, TypeDefinition> = {
           .string()
           .trim()
           .regex(DNS_LABEL, "Use lowercase letters, digits and hyphens, starting and ending with a letter or digit (max 63).")
-          .refine((v) => !v.startsWith("kube-") && v !== "default", { message: "This name is reserved by Kubernetes." }),
+          .refine((v) => !v.startsWith("kube-") && v !== "default", { error: "This name is reserved by Kubernetes." }),
         cpuCores: positiveDecimal("CPU quota", c.maxCpuCores),
         memoryGi: positiveDecimal("memory quota", c.maxMemoryGi),
       }),
