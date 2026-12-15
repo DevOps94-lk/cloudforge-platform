@@ -66,5 +66,12 @@ updates:
       day: monday
     cooldown:
       default-days: 7
+    # Major Java and Node upgrades are planned migrations (jlink module list, pom.xml, @types/node and
+    # CI change together). Minor, patch and digest updates still arrive automatically.
+    ignore:
+      - dependency-name: "eclipse-temurin"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "build(docker)"

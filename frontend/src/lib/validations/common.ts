@@ -14,10 +14,10 @@ function codePoints(value: string) {
 export const newPasswordSchema = z
   .string()
   .refine((value) => codePoints(value) >= PASSWORD_MIN_LENGTH, {
-    message: `Use at least ${PASSWORD_MIN_LENGTH} characters.`,
+    error: `Use at least ${PASSWORD_MIN_LENGTH} characters.`,
   })
   .refine((value) => utf8.encode(value).length <= PASSWORD_MAX_BYTES, {
-    message: `Use at most ${PASSWORD_MAX_BYTES} bytes (about ${PASSWORD_MAX_BYTES} plain characters).`,
+    error: `Use at most ${PASSWORD_MAX_BYTES} bytes (about ${PASSWORD_MAX_BYTES} plain characters).`,
   });
 
 export const displayNameSchema = z
@@ -34,6 +34,6 @@ export function withConfirmation<T extends z.ZodObject<{ newPassword: z.ZodType<
 ) {
   return schema.refine((values) => values.newPassword === values.confirmPassword, {
     path: ["confirmPassword"],
-    message: "Passwords don't match.",
+    error: "Passwords don't match.",
   });
 }

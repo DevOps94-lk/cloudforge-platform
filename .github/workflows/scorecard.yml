@@ -2,7 +2,7 @@
 # token permissions, branch protection, dangerous workflow patterns, signed releases …) and reports
 # each weakness as a code scanning alert (Security → Code scanning, tool "Scorecard").
 # Advisory: it never blocks a merge (the ruleset gates on CodeQL only). The score is also published
-# to the public OpenSSF API (publish_results): https://scorecard.dev/viewer/?uri=github.com/0019-KDU/CloudForge
+# to the public OpenSSF API (publish_results): https://scorecard.dev/viewer/?uri=github.com/DevOps94-lk/cloudforge-platform
 #
 # The scorecard-action's publishing requirements apply to this file: no top-level env or defaults,
 # no job-level env or defaults, and only approved actions in the job. Keep it minimal.

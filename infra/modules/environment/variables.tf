@@ -9,7 +9,7 @@ variable "environment" {
 }
 
 variable "github_repository" {
-  description = "owner/repository allowed to deploy, e.g. 0019-KDU/CloudForge."
+  description = "Repository allowed to deploy, as it appears in the OIDC subject: owner@owner-id/repo@repo-id."
   type        = string
 }
 

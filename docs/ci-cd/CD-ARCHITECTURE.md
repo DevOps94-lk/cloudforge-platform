@@ -24,7 +24,7 @@ Actions → Deploy → Run workflow (environment: production, image_tag: <sha st
 |---|---|
 | **Build once, promote** | Staging gets the images the CI run built and smoke-tested, loaded from the run's artifacts, not rebuilt. Production deploys the same ECR tag. ECR tags are immutable, so a SHA can't be overwritten. |
 | **Continuous delivery, not deployment** | Staging is automatic. Production needs one click plus an approval, which the study's evidence (and AWS's definition) recommends at this size. |
-| **No stored cloud credentials** | OIDC: the job gets 1-hour credentials for the environment's deploy role. That role trusts only `repo:0019-KDU/CloudForge:environment:<env>`, so a job gets AWS access only after the environment's protection rules pass. |
+| **No stored cloud credentials** | OIDC: the job gets 1-hour credentials for the environment's deploy role. That role trusts only `repo:DevOps94-lk@207823658/cloudforge-platform@1496546530:environment:<env>`, so a job gets AWS access only after the environment's protection rules pass. |
 | **Least privilege** | The deploy role can push or pull two ECR repositories, register task definitions, update its own two services, and pass its two task roles to ECS. Production's role can't push images at all. |
 | **Only CI-built images run** | When staging pushes an image, `actions/attest` signs a SLSA build provenance attestation for its digest with a short-lived Sigstore certificate tied to this repository's `deploy.yml` on `main`. Every deployment (staging, production, rollback) runs `verify-image-provenance.sh` first: an image pushed to ECR any other way has no valid attestation and is refused. No signing key exists to leak. |
 | **Fail safe** | ECS's deployment circuit breaker rolls back by itself if new tasks never become healthy. `ecs-deploy.sh` notices that and fails the run. |
@@ -46,7 +46,7 @@ Each step is a script in `.github/scripts/` (or one pinned action), so it can be
    ```bash
    aws ecr get-login-password | docker login --username AWS --password-stdin <account>.dkr.ecr.ap-south-1.amazonaws.com
    gh attestation verify oci://<account>.dkr.ecr.ap-south-1.amazonaws.com/cloudforge-backend:<sha> \
-     --repo 0019-KDU/CloudForge --signer-workflow 0019-KDU/CloudForge/.github/workflows/deploy.yml
+     --repo DevOps94-lk/cloudforge-platform --signer-workflow DevOps94-lk/cloudforge-platform/.github/workflows/deploy.yml
    ```
 4. **Deploy** (`ecs-deploy.sh`): validate the environment name and the full 40-character commit SHA (manual runs
    take free text, so nothing reaches a command unchecked) and check both images exist in ECR. Then, for

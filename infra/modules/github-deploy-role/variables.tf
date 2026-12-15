@@ -9,8 +9,13 @@ variable "oidc_provider_arn" {
 }
 
 variable "github_repository" {
-  description = "owner/repository, e.g. 0019-KDU/CloudForge."
+  description = "Repository as it appears in the OIDC subject: owner@owner-id/repo@repo-id."
   type        = string
+
+  validation {
+    condition     = can(regex("^[^/@:*]+@[0-9]+/[^/@:*]+@[0-9]+$", var.github_repository))
+    error_message = "Use owner@owner-id/repo@repo-id. Get it from: gh api repos/<owner>/<repo>/actions/oidc/customization/sub (sub_claim_prefix, without \"repo:\")."
+  }
 }
 
 variable "github_environment" {
