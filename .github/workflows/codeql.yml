@@ -19,7 +19,10 @@ on:
 permissions: {}
 
 concurrency:
-  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  # Pull requests: one group per PR, so a new commit cancels only that PR's obsolete analysis.
+  # Pushes, schedules and manual runs get a group of their own run, so none is cancelled or
+  # replaced (GitHub keeps only one pending run per group) and every commit on main is analysed.
+  group: ${{ github.event_name == 'pull_request' && format('codeql-pr-{0}', github.event.pull_request.number) || format('codeql-run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

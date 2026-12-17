@@ -26,7 +26,7 @@ outputs:
     description: "'true' when the exact cache key was restored (nothing new to save)."
     value: ${{ steps.maven-cache.outputs.cache-hit }}
   cache-key:
-    description: The exact cache key for this pom.xml and Maven wrapper version.
+    description: The exact cache key for these POMs and this backend/.mvn configuration.
     value: ${{ steps.maven-cache.outputs.cache-primary-key }}
   cache-paths:
     description: The cached directories, newline-separated (pass to actions/cache/save).
@@ -58,7 +58,9 @@ runs:
         path: |
           ~/.m2/repository
           ~/.m2/wrapper
-        key: maven-${{ runner.os }}-${{ hashFiles('backend/pom.xml', 'backend/.mvn/wrapper/maven-wrapper.properties') }}
+        # Everything that changes what Maven resolves: every POM (a module added later counts too)
+        # and backend/.mvn (wrapper version, extensions.xml, maven.config, jvm.config).
+        key: maven-${{ runner.os }}-${{ hashFiles('backend/**/pom.xml', 'backend/.mvn/**') }}
         # After a pom.xml change, start from the previous cache: only new artifacts are downloaded.
         # The setup-java-* key bootstraps from the caches setup-java saved before this action
         # existed; remove that line once maven-* entries exist (unused caches expire after 7 days).

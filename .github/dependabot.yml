@@ -75,3 +75,25 @@ updates:
         update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "build(docker)"
+
+  # Terraform providers (the .terraform.lock.hcl files). CI validates every root with
+  # -lockfile=readonly, so a provider update only lands through a reviewed pull request.
+  - package-ecosystem: terraform
+    directories:
+      - /infra/bootstrap
+      - /infra/global
+      - /infra/envs/staging
+      - /infra/envs/production
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      terraform-providers:
+        patterns: ["*"]
+    commit-message:
+      prefix: "build(infra)"

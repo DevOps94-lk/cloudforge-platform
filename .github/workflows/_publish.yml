@@ -1,0 +1,90 @@
+# Publish the images CI built and tested to ECR, and sign their build provenance. Called by ci.yml
+# only, for pushes to main after every required check passed (never for pull requests, which get no
+# AWS or signing permissions). Details: docs/ci-cd/CD-ARCHITECTURE.md#publish
+#
+#   1. download the image tars _images.yml uploaded in this run (download-artifact checks their digest)
+#   2. ecr-push-images.sh: push each as cloudforge-<component>:<commit-sha>, and check that the
+#      registry manifest is exactly the tested image; an existing tag is reused only if its
+#      provenance already verifies
+#   3. actions/attest: SLSA build provenance for the pushed manifest digests, signed with a
+#      short-lived Sigstore certificate whose identity is THIS reusable workflow on refs/heads/main
+#   4. verify-image-provenance.sh: check the result exactly as every deployment will
+#
+# The signer identity matters: verification accepts only provenance signed by _publish.yml, so a
+# deployment (deploy.yml) can verify images but never produce acceptable provenance itself.
+
+name: Publish images
+
+on:
+  workflow_call:
+    outputs:
+      backend-digest:
+        description: Verified manifest digest of cloudforge-backend:<commit-sha>
+        value: ${{ jobs.publish.outputs.backend-digest }}
+      frontend-digest:
+        description: Verified manifest digest of cloudforge-frontend:<commit-sha>
+        value: ${{ jobs.publish.outputs.frontend-digest }}
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Push to ECR and sign provenance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # The staging deploy role is the one allowed to push to ECR, and it trusts only jobs in the
+    # "staging" environment (OIDC subject …:environment:staging), whose deployment branch policy
+    # allows main only. deployment: false: this job uses the environment's protection and variables
+    # but is not a deployment, so it creates no deployment record.
+    environment:
+      name: staging
+      deployment: false
+    permissions:
+      contents: read
+      id-token: write # OIDC token for AWS, and for the Sigstore signing certificate
+      attestations: write # store the provenance (and read it back for verification)
+    outputs:
+      backend-digest: ${{ steps.verify.outputs.backend-digest }}
+      frontend-digest: ${{ steps.verify.outputs.frontend-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download tested images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "*-image-${{ github.sha }}"
+          path: ${{ runner.temp }}/images
+          digest-mismatch: error
+
+      - name: AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'ap-south-1' }}
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          role-session-name: github-publish-${{ github.run_id }}
+          role-duration-seconds: 3600
+
+      - name: Push tested images to ECR
+        id: push
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          ARTIFACT_DIR: ${{ runner.temp }}/images
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/ecr-push-images.sh "$COMMIT_SHA" "$ARTIFACT_DIR"
+
+      # Only images pushed by this run. A reused image was verified above and is never re-attested.
+      - name: Sign build provenance
+        if: steps.push.outputs.attest == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/image-digests.txt
+
+      - name: Verify published images
+        id: verify
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/verify-image-provenance.sh "$COMMIT_SHA"

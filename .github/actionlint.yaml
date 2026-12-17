@@ -1,0 +1,10 @@
+# actionlint configuration (the Workflow lint job and local runs read it automatically).
+#
+# Scoped, documented exceptions only: each one names a single file and a single message.
+paths:
+  # `concurrency.queue` is documented GitHub Actions syntax ("queue: max" keeps up to 100 pending
+  # runs instead of one), but actionlint 1.7.12 doesn't know the key yet. Remove this once a newer
+  # actionlint accepts it.
+  .github/workflows/deploy.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'

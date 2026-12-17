@@ -2,7 +2,9 @@
 # result feeds the ci-required gate.
 #
 #   actionlint  workflow syntax and expressions, plus ShellCheck on every `run:` block
-#   shellcheck  the standalone scripts in .github/scripts/
+#   shellcheck  the standalone scripts in .github/scripts/ (and their lib/ and tests/)
+#   tests       .github/scripts/tests/run-tests.sh: the publish, verify, deploy and smoke-test
+#               scripts against mocked aws/docker/gh, including their failure paths
 #   zizmor      workflow security (injection, permissions, pinning …), offline so no token reaches
 #               the container; online audits run weekly in security-scheduled.yml
 
@@ -21,7 +23,7 @@ env:
 
 jobs:
   lint:
-    name: actionlint, shellcheck, zizmor
+    name: actionlint, shellcheck, zizmor, script tests
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -36,8 +38,12 @@ jobs:
 
       - name: shellcheck (.github/scripts)
         run: |
+          # -x follows the `source` of lib/ecr.sh.
           docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo --entrypoint shellcheck "$ACTIONLINT_IMAGE" \
-            .github/scripts/*.sh
+            -x .github/scripts/*.sh .github/scripts/lib/*.sh .github/scripts/tests/*.sh
+
+      - name: Script tests
+        run: .github/scripts/tests/run-tests.sh
 
       - name: zizmor
         run: |

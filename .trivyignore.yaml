@@ -1,26 +1,20 @@
 # Trivy baseline: known findings that are tracked, not hidden.
-# Every entry needs a statement and an expiry date. When an entry expires the PR gate fails again,
-# so the finding must be fixed or explicitly re-justified in a reviewed pull request.
+# Every entry needs a statement that starts with its owner and acceptance date, and an expiry date
+# (expired_at). Trivy stops applying an entry the day it expires, so the PR gate fails again and the
+# finding must be fixed or explicitly re-justified in a reviewed pull request. This file is in
+# CODEOWNERS, so every exception needs the owners' review.
 # Policy: docs/ci-cd/CI-ARCHITECTURE.md#security-policy
 
-vulnerabilities:
-  - id: CVE-2026-102554
-    paths:
-      - "backend/pom.xml"
-      # The same jar inside the backend image (CI images job).
-      - "app/lib/guava-*.jar"
-    statement: >-
-      Baseline 2026-11-03. Transitive com.google.guava:guava 33.6.0-jre (fixed in 33.7.2), pulled in
-      by a cloud provider SDK. Tracked for an upgrade through Dependabot/the next dependency update;
-      the CI rollout deliberately makes no backend dependency changes.
-    expired_at: 2026-12-03
+# No accepted vulnerabilities. (CVE-2026-102554, guava, expired on 2026-12-03 and was removed: the
+# Trivy gates have passed since, so the finding no longer occurs.)
+vulnerabilities: []
 
 misconfigurations:
   - id: AWS-0054
     paths:
       - "infra/modules/app/alb.tf"
     statement: >-
-      Accepted 2026-11-23. Plain HTTP only between CloudFront and the internal load balancer, which
+      Owner @chira-2001. Accepted 2026-11-23. Plain HTTP only between CloudFront and the internal load balancer, which
       has no public address and is reached through a CloudFront VPC origin inside AWS's network;
       browsers always get HTTPS from CloudFront. An HTTPS listener needs an ACM certificate for a
       domain the project doesn't have yet. Re-review when a domain is added.
@@ -30,7 +24,7 @@ misconfigurations:
       - "infra/modules/app/ecs.tf"
       - "infra/modules/environment/main.tf"
     statement: >-
-      Accepted 2026-11-23. Egress is limited to TCP 443. The tasks must reach ECR, Secrets Manager,
+      Owner @chira-2001. Accepted 2026-11-23. Egress is limited to TCP 443. The tasks must reach ECR, Secrets Manager,
       CloudWatch and (when provisioning is enabled) the AWS, GCP and Kubernetes APIs, whose addresses
       are not fixed. The alternative, VPC interface endpoints, costs about $58/month per environment
       and still can't cover the non-AWS APIs. Re-review if provisioning targets become fixed.

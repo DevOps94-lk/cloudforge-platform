@@ -6,22 +6,27 @@
 #   .github/scripts/smoke-test-frontend-image.sh cloudforge-frontend:<tag>
 #
 # No backend is started: /api must reach the proxy (and fail with a gateway error), never the SPA.
+# The checks follow frontend/docker/default.conf.template (/healthz, /assets/, /index.html, the SPA
+# fallback and /api/). Docker picks the host port, so parallel runs can't collide.
+#
+# Tunables: STARTUP_TIMEOUT (seconds, default 30).
 set -euo pipefail
 
 image="${1:?usage: $0 <image>}"
 name="cf-frontend-smoke-$$"
-port="${SMOKE_PORT:-18080}"
-base="http://127.0.0.1:$port"
+startup_timeout="${STARTUP_TIMEOUT:-30}"
 failures=0
 
 cleanup() {
-  if [[ "$failures" -ne 0 ]]; then
+  local status=$?
+  if [[ "$status" -ne 0 || "$failures" -ne 0 ]]; then
     echo "---- container logs ----"
-    docker logs "$name" 2>&1 | tail -50 || true
+    docker logs "$name" 2>&1 | tail -n 50 || true
   fi
   docker rm -f "$name" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 check() { # check <description> <command...>
   local description="$1"; shift
@@ -34,19 +39,24 @@ check() { # check <description> <command...>
 }
 # "|| true": a failed request already shows up as status 000. It also keeps the script usable from
 # Git Bash on Windows (MSYS_NO_PATHCONV=1), where curl can't open /dev/null and exits 23.
-status() { curl -s -o /dev/null -w '%{http_code}' "$base$1" || true; }
-header() { curl -s -D - -o /dev/null "$base$1" | tr -d '\r' | grep -i "^$2:" | cut -d' ' -f2- || true; }
+status() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$base$1" || true; }
+header() { curl -s -D - -o /dev/null --max-time 10 "$base$1" | tr -d '\r' | grep -i "^$2:" | cut -d' ' -f2- || true; }
 
 docker run -d --name "$name" \
   --read-only --tmpfs /tmp \
   --cap-drop ALL --security-opt no-new-privileges \
-  -p "127.0.0.1:$port:8080" \
+  -p "127.0.0.1::8080" \
   -e CLOUDFORGE_BACKEND_URL=http://cloudforge-backend.invalid:8080 \
   "$image" >/dev/null
+base="http://$(docker port "$name" 8080/tcp | head -n 1)"
 
-# NGINX starts in about a second; allow 30 s for slow runners.
-for _ in $(seq 1 30); do
-  if curl -fsS "$base/healthz" >/dev/null 2>&1; then break; fi
+# NGINX starts in about a second.
+deadline=$((SECONDS + startup_timeout))
+until curl -fsS --max-time 5 "$base/healthz" >/dev/null 2>&1; do
+  if [[ "$(docker inspect --format '{{.State.Running}}' "$name")" != true ]] || ((SECONDS >= deadline)); then
+    echo "::error title=Frontend image smoke test::NGINX did not answer /healthz within ${startup_timeout}s"
+    exit 1
+  fi
   sleep 1
 done
 

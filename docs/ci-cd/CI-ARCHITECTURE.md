@@ -15,7 +15,7 @@ Five GitHub Actions workflows (an index for maintainers: [`.github/workflows/REA
 |---|---|---|---|
 | [`ci.yml`](../../.github/workflows/ci.yml) | PR to `main`, push to `main`, manual | The entry point: detects changes, calls the five `_*.yml` check workflows below, aggregates them into `ci-required`; on `main` also deploys to staging | **Yes**, through `ci-required` |
 | [`codeql.yml`](../../.github/workflows/codeql.yml) | PR to `main`, push to `main`, weekly, manual | CodeQL SAST for Java and TypeScript, results in Code scanning | **Yes**, for new high/critical alerts (ruleset, see [CodeQL](#codeql)) |
-| [`deploy.yml`](../../.github/workflows/deploy.yml) | Called by `ci.yml` (staging), manual (production promotion, rollback) | Deploys a commit's tested images to an ECS environment; see [CD-ARCHITECTURE.md](CD-ARCHITECTURE.md) | No (runs after merge) |
+| [`deploy.yml`](../../.github/workflows/deploy.yml) | Called by `ci.yml` (staging), manual (production promotion, rollback) | Verifies a commit's published images and deploys their digests to an ECS environment; see [CD-ARCHITECTURE.md](CD-ARCHITECTURE.md) | No (runs after merge) |
 | [`security-scheduled.yml`](../../.github/workflows/security-scheduled.yml) | Weekly, manual | Full-history secret scan, full vulnerability scan to Code scanning, online workflow audits | No (alerts and notifications) |
 | [`scorecard.yml`](../../.github/workflows/scorecard.yml) | Weekly, branch protection change, manual | OpenSSF Scorecard: rates the repository's supply-chain practices, results in Code scanning and on scorecard.dev | No (advisory) |
 
@@ -28,7 +28,9 @@ on their own and are part of `ci-required` through their calling job:
 | [`_frontend.yml`](../../.github/workflows/_frontend.yml) | `frontend` | Typecheck, lint, tests, build |
 | [`_images.yml`](../../.github/workflows/_images.yml) | `images` | One per component: build, SBOM, Trivy image scan, smoke test |
 | [`_security.yml`](../../.github/workflows/_security.yml) | `security` | `secrets` (Gitleaks), `dependency-review`, `trivy` |
-| [`_workflow-lint.yml`](../../.github/workflows/_workflow-lint.yml) | `workflows` | actionlint, shellcheck, zizmor |
+| [`_terraform.yml`](../../.github/workflows/_terraform.yml) | `terraform` | `terraform fmt -check`; `init -backend=false -lockfile=readonly` and `validate` for `bootstrap`, `global`, `envs/staging`, `envs/production` |
+| [`_workflow-lint.yml`](../../.github/workflows/_workflow-lint.yml) | `workflows` | actionlint, shellcheck, zizmor, script tests |
+| [`_publish.yml`](../../.github/workflows/_publish.yml) | `publish` (push to `main` only, after `ci-required`) | Push the tested images to ECR, sign their build provenance, verify it; see [CD-ARCHITECTURE.md](CD-ARCHITECTURE.md#publish) |
 
 On a pull request the checks appear as `<calling job> / <job>`, for example `Backend / Build and test` or
 `Image / backend`. The ruleset requires only `ci-required`, so these names can change without touching it.
@@ -37,7 +39,8 @@ Supporting files: [`dependabot.yml`](../../.github/dependabot.yml), [`CODEOWNERS
 [`.gitleaks.toml`](../../.gitleaks.toml), [`.trivyignore.yaml`](../../.trivyignore.yaml), [`frontend/.nvmrc`](../../frontend/.nvmrc),
 the composite action [`.github/actions/setup-backend`](../../.github/actions/setup-backend/action.yml) (JDK 21 and the
 Maven cache, shared by every job that runs `./mvnw`), and the scripts in [`.github/scripts/`](../../.github/scripts/):
-image smoke tests, the Maven download retry, the ECR push, the image provenance check and the ECS deployment.
+image smoke tests, the Maven download retry, the ECR push, the image provenance check and the ECS deployment
+(with shared helpers in `lib/` and mocked scenario tests in `tests/`).
 
 **Where logic lives.** Workflow YAML only wires jobs together. Anything longer than a few lines is a script in
 `.github/scripts/` (runnable and testable locally, checked by ShellCheck), and steps repeated across jobs are a
@@ -53,7 +56,8 @@ flowchart TD
     PR --> S[secrets<br/>Gitleaks on new commits]
     PR --> D[dependency-review<br/>new vulnerable deps]
     PR --> T[trivy<br/>deps, Dockerfiles, Terraform]
-    PR --> W[workflows<br/>actionlint + zizmor]
+    PR --> W[workflows<br/>actionlint, zizmor, script tests]
+    C -->|infra/** or workflows changed| TF[terraform<br/>fmt + validate]
     PR -.-> Q[CodeQL<br/>separate workflow, advisory]
 
     C -->|backend/** or workflows changed| B[backend<br/>./mvnw verify]
@@ -68,16 +72,19 @@ flowchart TD
     D --> R
     T --> R
     W --> R
+    TF --> R
 
     R --> G{Every job succeeded<br/>or was intentionally skipped?}
     G -->|Yes| M[Eligible for review and merge]
     G -->|No| X[Fix the failing job]
-    M -.->|after merge, on main only| DS[deploy-staging<br/>deploy.yml, see CD-ARCHITECTURE.md]
+    M -.->|after merge, on main only| P[publish<br/>_publish.yml: ECR push + signed provenance]
+    P -.-> DS[deploy-staging<br/>deploy.yml, see CD-ARCHITECTURE.md]
 ```
 
-All jobs except `backend`, `frontend` and `images` start immediately and run in parallel; those wait
-only for the few-second `changes` job. `ci-required` waits for everything. On `main`, `deploy-staging`
-runs after `ci-required` succeeds; it never runs for a pull request.
+All jobs except `backend`, `frontend`, `images` and `terraform` start immediately and run in parallel; those wait
+only for the few-second `changes` job. `ci-required` waits for everything. On `main`, `publish` and then
+`deploy-staging` run after `ci-required` succeeds; they never run for a pull request, which has no AWS,
+signing or attestation permission.
 
 ## 2. Workflow responsibilities
 
@@ -92,18 +99,23 @@ runs after `ci-required` succeeds; it never runs for a pull request.
 | `security` → `_security.yml`: `secrets` | Gitleaks on the commits the PR/push adds | always |
 | `security` → `_security.yml`: `dependency-review` | Blocks PRs that **add** a dependency with a HIGH/CRITICAL advisory | pull requests (skipped on pushes; `security` still succeeds) |
 | `security` → `_security.yml`: `trivy` | Fixable HIGH/CRITICAL vulnerabilities in `pom.xml`/`package-lock.json`; HIGH/CRITICAL misconfigurations in the Dockerfiles and the Terraform in `infra/` | always |
-| `workflows` → `_workflow-lint.yml` | actionlint (incl. ShellCheck) and zizmor (offline) over `.github/workflows`; ShellCheck over `.github/scripts` | always |
+| `terraform` → `_terraform.yml` | `terraform fmt -check -recursive`, then `init -backend=false -lockfile=readonly` + `validate` for every root, in the digest-pinned `hashicorp/terraform` image. No backend, no AWS credentials | `infra/` or CI files changed (PRs and `main`); manual runs |
+| `workflows` → `_workflow-lint.yml` | actionlint (incl. ShellCheck) and zizmor (offline) over `.github/workflows`; ShellCheck over `.github/scripts` (incl. `lib/`, `tests/`); `.github/scripts/tests/run-tests.sh` (mocked `aws`/`docker`/`gh`) | always |
 | `ci-required` | Aggregates all of the above into one status | always (`if: always()`) |
-| `deploy-staging` | Calls `deploy.yml`: pushes this run's tested images to ECR and rolls them out to the staging ECS services | push to `main`, after `ci-required` succeeded, when the repository variable `CD_STAGING_ENABLED` is `true` |
+| `publish` | Calls `_publish.yml`: pushes this run's tested images to ECR, signs their build provenance, verifies it | push to `main` with an image change, after `ci-required` succeeded, when the repository variable `CD_STAGING_ENABLED` is `true` |
+| `deploy-staging` | Calls `deploy.yml`: verifies the published images and rolls their digests out to the staging ECS services | after `publish` succeeded |
 
 ### Trigger conditions
 
-- **Pull requests to `main`:** full PR pipeline. A new commit cancels the PR's previous run (`concurrency`).
+- **Pull requests to `main`:** full PR pipeline. A new commit cancels that PR's previous run (concurrency group `ci-pr-<number>`).
+- **Concurrency on `main`:** every push gets its own group (`ci-run-<run id>`), so no merged commit's run is
+  cancelled or replaced. Deployments are queued per environment in `deploy.yml` (see
+  [CD-ARCHITECTURE.md](CD-ARCHITECTURE.md#concurrency)).
 - **Push to `main`** (a merge), compared with the previous `main` commit:
   - **any change in `backend/`, `frontend/` or the CI files:** everything runs (both stacks and both images, because a
     deployment needs both images of the commit), nothing is cancelled, artifacts are stored and (once enabled)
-    staging is deployed;
-  - **docs- or Terraform-only:** only the security checks run. The change was tested in its pull request and
+    published and deployed to staging;
+  - **docs- or Terraform-only:** only the security checks (and, for `infra/`, `terraform`) run. The change was tested in its pull request and
     changes no image, so nothing is built and nothing is deployed.
   - no usable previous commit (new branch, force push): full validation.
 - **`workflow_dispatch`:** manual full run (useful after changing repository settings).
@@ -128,8 +140,8 @@ Checked in the effective POM rather than assumed. The Spring Boot parent binds f
 | verify | fails the build if any integration test failed |
 
 - No database service is configured and no real database is ever reachable. Each run gets throwaway containers from the runner's Docker.
-- **Maven cache** (`~/.m2/repository` and the Maven distribution in `~/.m2/wrapper`), key: hash of `pom.xml` and the
-  wrapper properties, restored by the [`setup-backend`](../../.github/actions/setup-backend/action.yml) action. **Only this job saves it**, because `verify` needs every plugin and test dependency; the
+- **Maven cache** (`~/.m2/repository` and the Maven distribution in `~/.m2/wrapper`), key: hash of every `backend/**/pom.xml` and
+  everything in `backend/.mvn/` (wrapper properties, and any `maven.config`/`extensions.xml` added later), restored by the [`setup-backend`](../../.github/actions/setup-backend/action.yml) action. **Only this job saves it**, because `verify` needs every plugin and test dependency; the
   `trivy` job and the weekly scan only restore it. It is saved even when tests fail, and after a `pom.xml` change
   the previous cache is restored first, so only new artifacts are downloaded.
   An earlier setup (setup-java's built-in cache in both jobs) shared one key; the faster `trivy` job always saved
@@ -236,14 +248,13 @@ There is no Kubernetes or Helm in the repository.
 **Baselines are explicit and expire.**
 
 - `.gitleaks.toml` allows two reviewed test fixtures. The JWT key is allowed only as that exact value in that one file; the password-policy test file is allowed by exact path.
-- `.trivyignore.yaml` lists accepted vulnerabilities and misconfigurations, each with a statement and an `expired_at` date. When it expires the PR gate fails again, so the finding must be fixed or re-justified in a reviewed PR.
+- `.trivyignore.yaml` lists accepted vulnerabilities and misconfigurations, each with a statement naming the owner, the reason and the acceptance date, and an `expired_at` date. When it expires the PR gate fails again, so the finding must be fixed or re-justified in a reviewed PR.
 - Both files are covered by CODEOWNERS.
 
-Current baseline (2026-11-24):
+Current baseline (2026-12-17):
 
 | ID | Component | Status |
 |---|---|---|
-| CVE-2026-102554 (HIGH) | `com.google.guava:guava` 33.6.0-jre (transitive) → fix 33.7.2 | Baselined until **2026-12-03**; upgrade via Dependabot |
 | AWS-0054 (CRITICAL) | Plain HTTP between CloudFront and the internal load balancer (`infra/modules/app/alb.tf`) | Accepted until **2027-05-23**: the load balancer has no public address and is reached through a CloudFront VPC origin; HTTPS on that hop needs a domain certificate |
 | AWS-0104 (CRITICAL) | HTTPS (443) egress to any address from the ECS tasks | Accepted until **2027-05-23**: the tasks call AWS and cloud-provider APIs with changing addresses; VPC endpoints would cost ~$58/month and can't cover non-AWS APIs |
 
@@ -284,15 +295,15 @@ commit. Current pins (2026-11-30, including Dependabot's updates):
 | `actions/setup-java` | v6.2.0 | `77dd5b2ce225ea11469928ac317850245a74ae78` |
 | `actions/setup-node` | v7.1.0 | `949feb2413d6458794dcd2491c4babbbce0c15c1` |
 | `actions/upload-artifact` | v7.0.2 | `cf430e030ddbb5b0abf93d22962f4752f3646cd9` |
-| `actions/download-artifact` (deploy: the run's tested images) | v8.0.2 | `9000827ccba6bdab643e8b6fd33ac0654aef8333` |
+| `actions/download-artifact` (publish: the run's tested images) | v8.0.2 | `9000827ccba6bdab643e8b6fd33ac0654aef8333` |
 | `actions/cache` (`restore` in `setup-backend`, `save` in the backend job) | v6.1.0 | `55cc8345863c7cc4c66a329aec7e433d2d1c52a9` |
-| `actions/attest` (deploy: signed build provenance of pushed images) | v4.2.2 | `1e69f48acb82d1966a394da916b4c1698aa569d6` |
+| `actions/attest` (publish: signed build provenance of pushed images) | v4.2.2 | `1e69f48acb82d1966a394da916b4c1698aa569d6` |
 | `ossf/scorecard-action` (OpenSSF's official action; v2.5.0, not the 11-day-old v2.6.0) | v2.5.0 | `fa7117db83c52d787ae5a89f350999701505d78e` |
 | `actions/dependency-review-action` | v5.0.0 | `a1d282b36b6f3519aa1f3fc636f609c47dddb294` |
 | `github/codeql-action` (`init`, `analyze`, `upload-sarif`) | v4.39.3 | `33d7b85da1a04171e211befe2c739303b9a4c066` |
 | `docker/setup-buildx-action` (Docker's official action) | v4.4.1 | `f87e5991a6d7451dcb8d9637bfbc97413f497069` |
 | `docker/build-push-action` (Docker's official action; used build-only) | v7.4.0 | `c3c9e263c25d99ce0380d002d59b67737d91b0dc` |
-| `aws-actions/configure-aws-credentials` (AWS's official action; deploy only, OIDC) | v6.3.0 | `e1253824e5c10ff9df46874f81ed3ec929e19cfd` |
+| `aws-actions/configure-aws-credentials` (AWS's official action; publish and deploy only, OIDC) | v6.3.2 | `dc15517bef6b1d2dbba9c6871a971c61ecfbc08e` |
 
 **Third-party scanners run as official container images pinned by digest**, not through third-party
 actions:
@@ -324,7 +335,7 @@ Decision rules (tested against 13 scenarios before merging, see section 11):
 | Job result | Outcome |
 |---|---|
 | `success` | ok |
-| `skipped`, and skipping was expected | ok. Allowed only for `backend` (no backend/workflow change), `frontend` (no frontend/workflow change) and `images` (neither changed). `security` and `workflows` must always succeed; inside `security`, `dependency-review` skips on pushes by design, which GitHub counts as success for the calling job. |
+| `skipped`, and skipping was expected | ok. Allowed only for `backend` (no backend/workflow change), `frontend` (no frontend/workflow change) `images` (neither changed) and `terraform` (no `infra/` or CI change). `security` and `workflows` must always succeed; inside `security`, `dependency-review` skips on pushes by design, which GitHub counts as success for the calling job. |
 | `skipped` unexpectedly, e.g. backend changed but its job was skipped | **fail** |
 | `failure` or `cancelled` | **fail** |
 | `changes` itself failed | **fail** (the stacks are then skipped, and that skip doesn't count as intended) |
@@ -345,8 +356,8 @@ On every push to `main` that changes the application or CI (see [Trigger conditi
 | `backend-test-reports-<sha>`, `frontend-test-report-<sha>` | JUnit XML | 14 days |
 
 `build-info.json` records the component, commit SHA, ref, run ID, build time and toolchain version.
-When `CD_STAGING_ENABLED` is `true`, `deploy-staging` then pushes the two tested images to ECR as
-`:<commit-sha>` and deploys them to staging. Production is promoted by hand; see
+When `CD_STAGING_ENABLED` is `true`, `publish` then pushes the two tested images to ECR as
+`:<commit-sha>` and signs their provenance, and `deploy-staging` deploys their verified digests to staging. Production is promoted by hand; see
 [CD-ARCHITECTURE.md](CD-ARCHITECTURE.md).
 
 ## 9. Branch protection recommendations
@@ -367,16 +378,16 @@ Recommended once there are more contributors:
 ## 10. Secrets and permissions
 
 - **No secrets are stored for any workflow.** The credentials are the automatic, short-lived `GITHUB_TOKEN`
-  and, in the deploy job only, 1-hour AWS credentials obtained through OIDC.
-- `permissions: {}` at workflow level; every job declares the minimum: `contents: read`, plus `security-events: write` only for the jobs that upload to Code scanning and `id-token: write` only for `deploy-staging` and the deploy job. `ci-required` has no permissions.
+  and, in the publish and deploy jobs only, 1-hour AWS credentials obtained through OIDC.
+- `permissions: {}` at workflow level; every job declares the minimum: `contents: read`, plus `security-events: write` only for the jobs that upload to Code scanning `id-token: write` only for `publish`, `deploy-staging` and the jobs they call, `attestations: write` only for `publish` (signing) and `attestations: read` only for `deploy-staging`. `ci-required` has no permissions.
 - `actions/checkout` always uses `persist-credentials: false`, so the token isn't left in `.git/config` for later steps.
 - Event data (branch names, SHAs) reaches scripts only through `env:`, never by `${{ }}` interpolation inside `run:`, which prevents script injection.
 - `pull_request` (not `pull_request_target`): fork PRs run with a read-only token and no secrets.
 - The test and scan jobs have no cloud access at all: tests use Testcontainers and scripted provider fakes.
-- The deploy job assumes an IAM role through OIDC. The role trusts only this repository *and* the matching
+- The publish and deploy jobs assume an IAM role through OIDC (publish uses the staging role, with `deployment: false`). The role trusts only this repository *and* the matching
   GitHub environment (`repo:DevOps94-lk@207823658/cloudforge-platform@1496546530:environment:<env>`), so it gets AWS credentials only after
   that environment's protection rules (e.g. production's required reviewer) have passed. Its permissions:
-  push/pull the two ECR repositories, register task definitions, update its own two ECS services. GCP and
+  push/pull the two ECR repositories (staging only), register and tag task definitions, update its own two ECS services. GCP and
   Kubernetes credentials don't exist in CI.
 
 ## 11. Running the checks locally
@@ -400,6 +411,14 @@ docker run --rm -v "$PWD:/repo:ro" -v "$HOME/.m2/repository:/root/.m2/repository
   --ignorefile .trivyignore.yaml --exit-code 1 .
 docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12
 docker run --rm -v "$PWD:/repo:ro" -w /repo ghcr.io/zizmorcore/zizmor:1.32.0 --offline .github/workflows
+shellcheck -x .github/scripts/*.sh .github/scripts/lib/*.sh .github/scripts/tests/*.sh
+.github/scripts/tests/run-tests.sh   # deploy/publish scripts against mocked aws, docker, gh (needs jq)
+
+# Terraform (no backend, no AWS credentials): same as the terraform job
+terraform fmt -check -recursive infra
+for d in bootstrap global envs/staging envs/production; do
+  (cd infra/$d && terraform init -backend=false -input=false -lockfile=readonly && terraform validate)
+done
 
 # Production images: build, scan, smoke test (same scripts as CI)
 docker build -t cloudforge-backend:local backend
@@ -445,7 +464,8 @@ git ls-files -s backend/mvnw      # must show 100755
 
 ## 13. Current limitations
 
-- **The deployment path is unproven** until the AWS staging environment exists: `deploy-staging` is off (`CD_STAGING_ENABLED` unset), and `deploy.yml` (including signing and verifying image provenance) has passed actionlint, ShellCheck and zizmor but has not deployed yet.
+- **The publish and deployment path is unproven** until the AWS staging environment exists: `publish` and `deploy-staging` are off (`CD_STAGING_ENABLED` unset). `_publish.yml`, `deploy.yml` and their scripts have passed actionlint, ShellCheck, zizmor and the mocked script tests, but have not run against AWS or GitHub's attestation service yet (open points: [CD-ARCHITECTURE.md](CD-ARCHITECTURE.md#not-yet-proven)).
+- **`queue` is ignored by actionlint** in `deploy.yml` (`.github/actionlint.yaml`): actionlint 1.7.12 doesn't know the key yet.
 - **zizmor's `self-repository` finding is suppressed** on the one local reusable-workflow call: GitHub's newer `$/` syntax isn't understood by actionlint 1.7.12 yet. Switch when it is.
 - **Dependency Review sees Maven direct dependencies only.** GitHub reads `pom.xml` statically. Transitive Maven vulnerabilities are caught by Trivy instead.
 - **Scanner image digests aren't updated by Dependabot** (see section 6).
@@ -474,6 +494,5 @@ image job, and CodeQL in about 3 minutes. A cold cache (any `pom.xml` change) ad
 2. **Coverage:** JaCoCo + Vitest coverage published as artifacts; a threshold on *new* code once a baseline exists.
 3. **Maven dependency submission**, so Dependency Review also sees transitive Maven dependencies.
 4. **Merge queue** (`merge_group` trigger) once several people merge concurrently.
-5. **SBOM attestation:** the deploy job signs build provenance; attesting the CycloneDX SBOM the images job already produces (`actions/attest` with `sbom-path`) would make it verifiable too.
-6. **Deploy by image digest:** task definitions reference the immutable ECR tag (`:<commit-sha>`), and the deploy verifies the provenance of the digest behind it; pinning `@sha256:…` in the task definition would make the reference itself cryptographic.
-7. **Multi-arch images** (`linux/arm64`) if a deployment target needs them; CI builds `linux/amd64` only.
+5. **SBOM attestation:** the publish job signs build provenance; attesting the CycloneDX SBOM the images job already produces (`actions/attest` with `sbom-path`) would make it verifiable too.
+6. **Multi-arch images** (`linux/arm64`) if a deployment target needs them; CI builds `linux/amd64` only.
