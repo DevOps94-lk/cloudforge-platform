@@ -11,7 +11,7 @@
 # FROM line, not through ARGs, so Dependabot can update the tag and digest together.
 
 # ---- dependencies --------------------------------------------------------------------------------
-FROM node:22.23.5-alpine3.24@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS deps
+FROM node:22.24.0-alpine3.24@sha256:c61d3350ca158f233d0089b94230c2225bbad04cf25d7c7b9f7dd1a113ff8a75 AS deps
 WORKDIR /app
 ENV CI=true
 # Manifests first: this layer is reused until package.json or the lockfile changes.
