@@ -98,7 +98,11 @@ docker push $REGISTRY/cloudforge-backend:$TAG
 docker push $REGISTRY/cloudforge-frontend:$TAG
 echo $TAG                                      # use as image_tag in step 4
 ```
-From then on the CD workflow pushes images.
+From then on CI publishes images (`_publish.yml`: push, then signed build provenance). These hand-pushed
+images have **no provenance**, so the Deploy workflow refuses them: they only exist to let Terraform create the
+services. The first real deployment is the next merge to `main` after `CD_STAGING_ENABLED` is set. Don't push a
+commit by hand that CI will publish later: ECR tags are immutable, and CI then stops with "Unverified existing
+image" until an administrator deletes that tag.
 
 **4. Staging**
 ```bash
@@ -137,6 +141,10 @@ terraform output
 
 ```bash
 terraform fmt -recursive -check
-cd envs/staging && terraform init -backend=false && terraform validate
+for d in bootstrap global envs/staging envs/production; do
+  (cd $d && terraform init -backend=false -input=false -lockfile=readonly && terraform validate)
+done
 ```
-CI's Trivy job also scans this folder for misconfigurations on every pull request.
+CI runs the same checks (`_terraform.yml`) whenever `infra/` changes, and its Trivy job scans this folder for
+misconfigurations on every pull request. `-lockfile=readonly` fails if a root's `.terraform.lock.hcl` doesn't
+match its provider constraints: update the lock file (`terraform init -upgrade`) in the same pull request.

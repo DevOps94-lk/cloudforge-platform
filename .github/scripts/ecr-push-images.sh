@@ -1,48 +1,99 @@
 #!/usr/bin/env bash
-# Push one commit's tested images to ECR: build once, never rebuild.
+# Publish one commit's tested images to ECR: build once, never rebuild.
 #
 #   .github/scripts/ecr-push-images.sh <commit-sha> <image-artifact-dir>
 #
-# Loads the `docker save` tars that CI built, scanned and smoke-tested, and pushes them as
-# <registry>/cloudforge-<component>:<commit-sha>. A tag that is already in ECR (a re-run) is not
-# pushed again: the repositories have immutable tags.
+# Runs in _publish.yml, after every CI check of the commit passed. For each component:
 #
-# Writes the pushed image digests in `sha256sum` format to $RUNNER_TEMP/image-digests.txt, for the
-# provenance attestation step (actions/attest, subject-checksums). The subject names leave out the
-# registry host, so the AWS account ID is not published in the public transparency log.
+#   tag not in ECR yet   load the `docker save` tar that _images.yml built, scanned and smoke-tested
+#                        (download-artifact has already checked the artifact's digest), check that it
+#                        is this commit's build, push it as cloudforge-<component>:<commit-sha>, then
+#                        check that the registry's manifest is exactly the loaded image. Its digest is
+#                        written to $RUNNER_TEMP/image-digests.txt for the attestation step.
+#   tag already in ECR   tags are immutable, so it can't be pushed again (a re-run). It is reused ONLY
+#                        if it already carries valid provenance for this commit from this repository's
+#                        _publish.yml; otherwise the script fails. An existing image never gets new
+#                        provenance, because nothing proves it is the image CI tested.
 #
-# Needs AWS credentials (the GitHub OIDC deploy role) and AWS_REGION.
+# image-digests.txt uses the `sha256sum` format that actions/attest's subject-checksums expects
+# ("<hex>  <name>"). Subject names leave out the registry host, so the AWS account ID is not
+# published in the public transparency log; verification checks the name (lib/ecr.sh).
+#
+# Needs AWS credentials (the GitHub OIDC deploy role), AWS_REGION, GH_TOKEN and GITHUB_REPOSITORY.
 set -euo pipefail
+shopt -s inherit_errexit # functions called in $(…) stop at the first failing command too
+
+# shellcheck source=.github/scripts/lib/ecr.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/ecr.sh"
 
 tag="${1:?usage: $0 <commit-sha> <image-artifact-dir>}"
 artifact_dir="${2:?usage: $0 <commit-sha> <image-artifact-dir>}"
 [[ "$tag" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Image tag must be a full 40-character commit SHA, got: $tag"; exit 1; }
-: "${AWS_REGION:?AWS_REGION must be set}"
+: "${AWS_REGION:?AWS_REGION must be set}" "${GH_TOKEN:?GH_TOKEN must be set}" "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set}"
 
-components=(backend frontend)
 account=$(aws sts get-caller-identity --query Account --output text)
 registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
 digests="${RUNNER_TEMP:-/tmp}/image-digests.txt"
 : >"$digests"
 
-aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+aws ecr get-login-password | docker login --username AWS --password-stdin "$registry" >/dev/null
 
-for component in "${components[@]}"; do
-  repo="cloudforge-$component"
-  if aws ecr describe-images --repository-name "$repo" --image-ids imageTag="$tag" >/dev/null 2>&1; then
-    echo "$repo:$tag is already in ECR (re-run); tags are immutable, not pushing again."
-  else
-    tar="$artifact_dir/$component-image-$tag/image.tar"
-    [[ -f "$tar" ]] || { echo "::error::Missing image artifact $tar"; exit 1; }
-    docker load -i "$tar"
-    docker tag "$repo:ci-$tag" "$registry/$repo:$tag"
-    docker push "$registry/$repo:$tag"
+# push_tested_image <component>: prints the pushed manifest digest.
+push_tested_image() {
+  local component="$1" repo="cloudforge-$1" tar local_ref revision image_id digest
+  tar="$artifact_dir/$component-image-$tag/image.tar"
+  local_ref="$repo:ci-$tag"
+  [[ -f "$tar" ]] || { echo "::error title=Missing image artifact::$tar not found. The images job must upload it for pushes to main." >&2; return 1; }
+
+  docker load -i "$tar" >&2 || { echo "::error title=docker load failed::Could not load $tar" >&2; return 1; }
+  image_id=$(docker image inspect --format '{{.Id}}' "$local_ref" 2>/dev/null) \
+    || { echo "::error title=Wrong image artifact::$tar does not contain $local_ref" >&2; return 1; }
+  # The build stamps the commit into the image (OCI revision label). A mismatch means the artifact
+  # belongs to another commit.
+  revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$local_ref")
+  [[ "$revision" == "$tag" ]] \
+    || { echo "::error title=Wrong image artifact::$local_ref was built from '$revision', not $tag" >&2; return 1; }
+
+  docker tag "$local_ref" "$registry/$repo:$tag" || return 1
+  docker push "$registry/$repo:$tag" >&2 || { echo "::error title=docker push failed::Could not push $repo:$tag" >&2; return 1; }
+
+  digest=$(ecr_image_digest "$repo" "$tag") || return 1
+  # Bind the registry digest to the tested image: the image ID of what was loaded must be one of the
+  # digests that identify the pushed manifest (its config, or the manifest/index itself).
+  if ! ecr_image_ids "$repo" "$digest" | grep -qxF "$image_id"; then
+    echo "::error title=Pushed image differs::$repo@$digest is not the tested image $image_id" >&2
+    return 1
   fi
+  printf '%s\n' "$digest"
+}
 
-  # The registry's manifest digest: what ECS pulls and what the attestation must name.
-  digest=$(aws ecr describe-images --repository-name "$repo" --image-ids imageTag="$tag" \
-    --query 'imageDetails[0].imageDigest' --output text)
-  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Unexpected digest for $repo:$tag: $digest"; exit 1; }
-  echo "${digest#sha256:}  $repo" >>"$digests"
-  echo "$repo:$tag → $digest"
+for component in backend frontend; do
+  repo="cloudforge-$component"
+  rc=0
+  digest=$(ecr_image_digest "$repo" "$tag") || rc=$?
+  case "$rc" in
+    0)
+      if verify_image_provenance "$registry" "$component" "$digest" "$tag"; then
+        echo "$repo:$tag is already in ECR with valid provenance (re-run): reusing $digest"
+        continue
+      fi
+      echo "::error title=Unverified existing image::$repo:$tag already exists in ECR but has no valid provenance for this commit. Tags are immutable and an unverified image is never re-attested: investigate how it got there, delete the tag (an ECR administrator), then re-run."
+      exit 1
+      ;;
+    3)
+      digest=$(push_tested_image "$component")
+      echo "${digest#sha256:}  $repo" >>"$digests"
+      echo "$repo:$tag pushed → $digest"
+      ;;
+    *)
+      exit 1
+      ;;
+  esac
 done
+
+# Tell the workflow whether there is anything new to attest.
+if [[ -s "$digests" ]]; then
+  echo "attest=true" >>"${GITHUB_OUTPUT:-/dev/null}"
+else
+  echo "attest=false" >>"${GITHUB_OUTPUT:-/dev/null}"
+fi

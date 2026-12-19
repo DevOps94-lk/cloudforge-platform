@@ -1,0 +1,61 @@
+# Terraform static validation. Called by ci.yml only (never triggered on its own) when infra/ or the
+# CI definitions change; its result feeds the ci-required gate.
+#
+#   fmt       terraform fmt -check across infra/
+#   validate  every root module (bootstrap, global, envs/*): init WITHOUT a backend and with the
+#             committed provider lock files (-lockfile=readonly), then terraform validate
+#
+# No AWS credentials, no state, no plan, no apply: nothing here can read or change real
+# infrastructure, so it is safe for any pull request. Misconfigurations (open security groups,
+# missing encryption …) are scanned by Trivy in _security.yml. Plans and applies stay manual
+# (infra/README.md): a plan needs read access to the state and the account.
+
+name: Terraform
+
+on:
+  workflow_call:
+
+permissions: {}
+
+env:
+  # Official image pinned by digest (docs/ci-cd/CI-ARCHITECTURE.md#6-action-and-image-pinning).
+  # Keep at or above the roots' required_version (>= 1.11).
+  TERRAFORM_IMAGE: hashicorp/terraform:1.14.6@sha256:47767069b0be3969e5dfaf1c5b01030ce4510002dec43b68380ba7c0799c7f31
+
+jobs:
+  validate:
+    name: fmt, validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: terraform fmt
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo/infra "$TERRAFORM_IMAGE" \
+            fmt -check -recursive -diff
+
+      - name: terraform validate
+        run: |
+          # One provider download for all roots; .terraform goes to a throwaway directory inside the
+          # container, so the checkout stays untouched.
+          mkdir -p "$RUNNER_TEMP/terraform-plugins"
+          failed=0
+          for root in bootstrap global envs/staging envs/production; do
+            echo "::group::$root"
+            if docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -v "$RUNNER_TEMP/terraform-plugins:/plugins" \
+                -e TF_PLUGIN_CACHE_DIR=/plugins -e TF_DATA_DIR=/tmp/terraform -e TF_IN_AUTOMATION=1 \
+                -w "/repo/infra/$root" --entrypoint sh "$TERRAFORM_IMAGE" -c \
+                'terraform init -backend=false -input=false -lockfile=readonly && terraform validate -no-color'; then
+              echo "::endgroup::"
+            else
+              echo "::endgroup::"
+              echo "::error title=terraform validate::infra/$root is not valid"
+              failed=1
+            fi
+          done
+          exit "$failed"

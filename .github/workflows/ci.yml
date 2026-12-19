@@ -7,9 +7,11 @@
 #   changes ──┬─► backend    _backend.yml        build, unit + integration tests
 #             ├─► frontend   _frontend.yml       typecheck, lint, tests, build
 #             ├─► images     _images.yml         Docker build, SBOM, Trivy image scan, smoke test
+#             ├─► terraform  _terraform.yml      fmt, init without backend, validate (infra/)
 #             ├─► security   _security.yml       Gitleaks, Dependency review, Trivy repo scan
-#             └─► workflows  _workflow-lint.yml  actionlint, shellcheck, zizmor
-#                    └─► ci-required ─► deploy-staging (deploy.yml, push to main only)
+#             └─► workflows  _workflow-lint.yml  actionlint, shellcheck, zizmor, script tests
+#                    └─► ci-required ─► publish (_publish.yml) ─► deploy-staging (deploy.yml)
+#                                        push to main only: ECR push, signed provenance, deployment
 #
 # The "_" files have only a workflow_call trigger: they never run on their own, so a required check
 # can't be bypassed by them not running. Add a new check as a job in one of them (or as a new "_"
@@ -33,9 +35,13 @@ on:
 permissions: {}
 
 concurrency:
-  # One run per PR (or per ref for pushes). New PR commits cancel the obsolete run; pushes to main
-  # are never cancelled, so every merged commit gets its own validated build.
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # Pull requests: one group per PR, so a new commit cancels that PR's obsolete run and never
+  # another PR's. Everything else (pushes to main, manual runs) gets a group of its own run: no run
+  # is cancelled or replaced, so every commit merged to main is validated and published. (One shared
+  # group would not do: GitHub keeps only ONE pending run per group and cancels older pending ones.)
+  # Deployments are serialised per environment in deploy.yml, which also skips commits older than
+  # the one already running.
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -54,6 +60,7 @@ jobs:
       frontend: ${{ steps.filter.outputs.frontend }}
       # JSON list of the container images to build, e.g. ["backend","frontend"] or [].
       images: ${{ steps.filter.outputs.images }}
+      terraform: ${{ steps.filter.outputs.terraform }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,7 +78,8 @@ jobs:
         run: |
           full() {
             echo "Full validation: $1"
-            { echo "backend=true"; echo "frontend=true"; echo 'images=["backend","frontend"]'; } >> "$GITHUB_OUTPUT"
+            # Terraform follows the diff when there is one; without a diff, validate it too.
+            { echo "backend=true"; echo "frontend=true"; echo 'images=["backend","frontend"]'; echo "terraform=${terraform:-true}"; } >> "$GITHUB_OUTPUT"
             exit 0
           }
           case "$EVENT_NAME" in
@@ -89,6 +97,10 @@ jobs:
           while IFS= read -r file; do echo "  $file"; done <<<"$changed"
           # CI definitions affect every job, so a workflow change re-runs both stacks.
           shared='^(\.github/workflows/|\.github/actions/|\.github/scripts/)'
+          # Terraform is validated whenever infrastructure code (or CI) changes, on PRs and on main.
+          terraform=false
+          if grep -qE "^infra/|$shared" <<<"$changed"; then terraform=true; fi
+          echo "terraform=$terraform"
           # On main every application change rebuilds and deploys BOTH images (a deployment needs both
           # images of the commit). Docs- or Terraform-only merges were fully tested in their pull
           # request and change no image, so only the cheap security checks run and nothing deploys.
@@ -97,7 +109,7 @@ jobs:
               full "application or CI change on main"
             fi
             echo "No application or CI change: build, tests, images and deployment are skipped."
-            { echo "backend=false"; echo "frontend=false"; echo 'images=[]'; } >> "$GITHUB_OUTPUT"
+            { echo "backend=false"; echo "frontend=false"; echo 'images=[]'; echo "terraform=$terraform"; } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           backend=false; frontend=false
@@ -106,7 +118,7 @@ jobs:
           images=$(jq -cn --argjson b "$backend" --argjson f "$frontend" \
             '[if $b then "backend" else empty end, if $f then "frontend" else empty end]')
           echo "backend=$backend frontend=$frontend images=$images"
-          { echo "backend=$backend"; echo "frontend=$frontend"; echo "images=$images"; } >> "$GITHUB_OUTPUT"
+          { echo "backend=$backend"; echo "frontend=$frontend"; echo "images=$images"; echo "terraform=$terraform"; } >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------------------------
   # The checks, one reusable workflow per concern. Each file documents its own jobs.
@@ -137,6 +149,14 @@ jobs:
     with:
       components: ${{ needs.changes.outputs.images }}
 
+  terraform:
+    name: Terraform
+    needs: changes
+    if: needs.changes.outputs.terraform == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_terraform.yml # zizmor: ignore[self-repository]
+
   # Always runs, also for docs- and Terraform-only changes.
   security:
     name: Security
@@ -158,7 +178,7 @@ jobs:
   ci-required:
     name: ci-required
     if: ${{ always() }}
-    needs: [changes, backend, frontend, images, security, workflows]
+    needs: [changes, backend, frontend, images, terraform, security, workflows]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -169,6 +189,7 @@ jobs:
           BACKEND_EXPECTED: ${{ needs.changes.outputs.backend }}
           FRONTEND_EXPECTED: ${{ needs.changes.outputs.frontend }}
           IMAGES_EXPECTED: ${{ needs.changes.outputs.images }}
+          TERRAFORM_EXPECTED: ${{ needs.changes.outputs.terraform }}
         run: |
           # A job may be "skipped" only when skipping it was the intended outcome. Anything else that
           # is not "success" (failure, cancelled, or an unexpected skip) fails this check.
@@ -177,6 +198,7 @@ jobs:
               backend)  [[ "$BACKEND_EXPECTED" != "true" ]] ;;
               frontend) [[ "$FRONTEND_EXPECTED" != "true" ]] ;;
               images)   [[ "$IMAGES_EXPECTED" == "[]" ]] ;;
+              terraform) [[ "$TERRAFORM_EXPECTED" != "true" ]] ;;
               *)        return 1 ;;
             esac
           }
@@ -198,25 +220,37 @@ jobs:
           echo "All required jobs passed."
 
   # ---------------------------------------------------------------------------------------------
-  # Continuous delivery to staging: every push to main that passed every check is deployed with the
-  # exact images _images.yml built and tested in this run. Production is promoted manually
-  # (Actions → Deploy → Run workflow), behind the "production" environment's approval.
+  # Continuous delivery to staging, for every push to main that passed every check and built images.
   # Off until the AWS infrastructure exists: set the repository variable CD_STAGING_ENABLED=true.
+  #
+  #   publish         push the exact images _images.yml built and tested in this run to ECR, and sign
+  #                   their SLSA build provenance (the only job that can create acceptable provenance)
+  #   deploy-staging  verify that provenance and deploy the verified digests
+  #
+  # Production is promoted manually (Actions → Deploy → Run workflow), behind the "production"
+  # environment's approval, with the same verification.
   # ---------------------------------------------------------------------------------------------
-  deploy-staging:
-    name: Deploy to staging
+  publish:
+    name: Publish images
     needs: [changes, ci-required]
-    # Only commits that built new images; a docs- or Terraform-only merge leaves staging as it is.
+    # Docs- or Terraform-only merges build no image, so nothing is published or deployed.
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && vars.CD_STAGING_ENABLED == 'true' && needs.changes.outputs.images != '[]'
-    # deploy.yml's job needs all three.
     permissions:
       contents: read
       id-token: write
       attestations: write
+    uses: ./.github/workflows/_publish.yml # zizmor: ignore[self-repository]
+
+  deploy-staging:
+    name: Deploy to staging
+    needs: publish
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
     uses: ./.github/workflows/deploy.yml # zizmor: ignore[self-repository]
     with:
       environment: staging
       image_tag: ${{ github.sha }}
-      push_images: true

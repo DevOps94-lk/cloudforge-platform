@@ -6,14 +6,16 @@ An index for maintainers. The design and the reasons behind it are in
 
 | Workflow | Runs on | What it does | Blocks merges? |
 |---|---|---|---|
-| [`ci.yml`](ci.yml) | PR to `main`, push to `main`, manual | Entry point: change detection, calls the `_*.yml` checks below, the `ci-required` gate; on `main` also `deploy-staging` | **Yes** (`ci-required`) |
+| [`ci.yml`](ci.yml) | PR to `main`, push to `main`, manual | Entry point: change detection, calls the `_*.yml` checks below, the `ci-required` gate; on `main` also `publish` and `deploy-staging` | **Yes** (`ci-required`) |
 | [`_backend.yml`](_backend.yml) | Called by `ci.yml` | `./mvnw verify`: unit + integration tests, jar | through `ci-required` |
 | [`_frontend.yml`](_frontend.yml) | Called by `ci.yml` | Typecheck, lint, tests, production build | through `ci-required` |
 | [`_images.yml`](_images.yml) | Called by `ci.yml` | Docker build, SBOM, Trivy image scan, smoke test, per component | through `ci-required` |
 | [`_security.yml`](_security.yml) | Called by `ci.yml` | Gitleaks, Dependency review, Trivy repo scan | through `ci-required` |
-| [`_workflow-lint.yml`](_workflow-lint.yml) | Called by `ci.yml` | actionlint, shellcheck, zizmor | through `ci-required` |
+| [`_workflow-lint.yml`](_workflow-lint.yml) | Called by `ci.yml` | actionlint, shellcheck, zizmor, script tests (`.github/scripts/tests/run-tests.sh`) | through `ci-required` |
+| [`_terraform.yml`](_terraform.yml) | Called by `ci.yml` (when `infra/` or CI changed) | `terraform fmt -check`, then `init -backend=false -lockfile=readonly` + `validate` for every root | through `ci-required` |
+| [`_publish.yml`](_publish.yml) | Called by `ci.yml`, push to `main` only, after `ci-required` | Push the tested images to ECR, sign their build provenance, verify it | No (after merge) |
 | [`codeql.yml`](codeql.yml) | PR, push to `main`, weekly, manual | CodeQL SAST for Java and TypeScript | **Yes**, through the ruleset (new high/critical alerts) |
-| [`deploy.yml`](deploy.yml) | Called by `ci.yml` (staging); manual (production, rollback) | Push tested images to ECR, sign and verify build provenance, roll out to ECS | No (after merge) |
+| [`deploy.yml`](deploy.yml) | Called by `ci.yml` (staging); manual (production, rollback) | Verify build provenance, roll out the verified digests to ECS (never pushes or signs) | No (after merge) |
 | [`security-scheduled.yml`](security-scheduled.yml) | Weekly, manual | Full-history Gitleaks, all-severity Trivy to Code scanning, online zizmor audits | No (alerts) |
 | [`scorecard.yml`](scorecard.yml) | Weekly, branch protection change, manual | OpenSSF Scorecard to Code scanning and scorecard.dev | No (advisory) |
 
@@ -35,10 +37,16 @@ Called with `uses: ./.github/workflows/deploy.yml` (from `ci.yml`) or started fr
 | Input | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `environment` | string (`staging` / `production`) | yes | | GitHub environment and ECS cluster `cloudforge-<environment>` |
-| `image_tag` | string | yes | | Full 40-character commit SHA; its images must be in ECR unless `push_images` is set |
-| `push_images` | boolean | no (`workflow_call` only) | `false` | Push this run's tested image artifacts to ECR and sign their provenance first |
+| `image_tag` | string | yes | | Full 40-character commit SHA; `_publish.yml` must have published its images |
 
-The caller must grant `contents: read`, `id-token: write` and `attestations: write`.
+The caller must grant `contents: read`, `id-token: write` and `attestations: read`. Calls from `ci.yml` run in
+automatic mode (an older commit than the running one is skipped); manual runs deploy exactly the SHA given.
+
+## Reusable workflow: `_publish.yml`
+
+No inputs. Outputs `backend-digest` and `frontend-digest` (verified `sha256:` manifest digests). The caller must
+grant `contents: read`, `id-token: write` and `attestations: write`, and must call it only for pushes to `main`:
+its signature is what every deployment trusts.
 
 ## Composite actions (`.github/actions/`)
 
@@ -54,9 +62,11 @@ Logic longer than a few lines lives here, so it can run locally and is checked b
 |---|---|---|
 | `maven-resolve-with-retry.sh` | `_security.yml`, `security-scheduled.yml` | `./mvnw test-compile` (fills `~/.m2` for the offline Trivy scan) with waits for Maven Central rate limits |
 | `smoke-test-backend-image.sh`, `smoke-test-frontend-image.sh` | `_images.yml` | Run the image hardened (read-only, non-root, no capabilities) and check it answers |
-| `ecr-push-images.sh` | `deploy.yml` | Load the tested image tars, push them to ECR, record their digests |
-| `verify-image-provenance.sh` | `deploy.yml` | `gh attestation verify` both images; refuse images CI did not build |
-| `ecs-deploy.sh` | `deploy.yml` | Register task definitions and roll out backend, then frontend |
+| `ecr-push-images.sh` | `_publish.yml` | Push the tested image tars to ECR and check the pushed manifest is the tested image; reuse an existing tag only if its provenance verifies |
+| `verify-image-provenance.sh` | `_publish.yml`, `deploy.yml` | Resolve both tags to digests once, `gh attestation verify` them (signer `_publish.yml`, `main`, exact commit); output the digests |
+| `ecs-deploy.sh` | `deploy.yml` | Register task definitions pinned by digest, roll out backend then frontend, restore updated services on failure |
+| `lib/ecr.sh` | the three scripts above | Shared helpers: ECR digest lookup (only "image not found" counts as missing), manifest IDs, provenance verification |
+| `tests/run-tests.sh` | `_workflow-lint.yml` | Scenario tests for the scripts above with mocked `aws`, `docker` and `gh` (no cloud access) |
 
 ## Conventions
 
@@ -73,4 +83,5 @@ Logic longer than a few lines lives here, so it can run locally and is checked b
   only required status check and can't see other workflows.
 - **Called workflows declare their own `env` and `permissions`**: nothing is inherited from `ci.yml`, and a
   called job gets at most what its calling job grants.
-- **Before pushing a workflow change**, run actionlint, ShellCheck and zizmor (commands in CI-ARCHITECTURE.md section 11).
+- **Before pushing a workflow change**, run actionlint, ShellCheck, zizmor and `.github/scripts/tests/run-tests.sh` (commands in CI-ARCHITECTURE.md section 11).
+- **actionlint config** ([`.github/actionlint.yaml`](../actionlint.yaml)) ignores exactly one message: `queue` in `deploy.yml`'s concurrency, which actionlint 1.7.12 doesn't know yet. Remove it once actionlint supports `queue`.

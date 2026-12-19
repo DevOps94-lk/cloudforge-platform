@@ -78,9 +78,24 @@ data "aws_iam_policy_document" "deploy" {
     sid = "TaskDefinitions"
     actions = [
       "ecs:DescribeTaskDefinition",
+      "ecs:ListTagsForResource", # describe-task-definition --include TAGS
       "ecs:RegisterTaskDefinition",
     ]
     resources = ["*"]
+  }
+
+  # A new revision keeps the family's tags (ecs-deploy.sh). Tagging is allowed only as part of
+  # registering a task definition, never on an existing resource.
+  statement {
+    sid       = "TagNewTaskDefinitions"
+    actions   = ["ecs:TagResource"]
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "ecs:CreateAction"
+      values   = ["RegisterTaskDefinition"]
+    }
   }
 
   statement {

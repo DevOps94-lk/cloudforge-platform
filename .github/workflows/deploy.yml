@@ -1,6 +1,6 @@
 # CloudForge deployment to an ECS environment. Architecture: docs/ci-cd/CD-ARCHITECTURE.md
 #
-#   - staging:    called by CI after every successful push to main (pushes the images CI tested)
+#   - staging:    called by CI after every push to main whose images _publish.yml published
 #   - production: run manually ("Run workflow") with the commit SHA staging is running; the
 #                 "production" GitHub environment requires an approval before AWS credentials exist
 #   - rollback:   run manually with an earlier commit SHA, for either environment
@@ -8,9 +8,9 @@
 # AWS access is OIDC only: the job exchanges a GitHub token for short-lived credentials of the
 # environment's deploy role, which trusts only this repository's jobs in that GitHub environment.
 #
-# Supply chain: when staging pushes the tested images, it signs a SLSA build provenance attestation
-# for each image digest (actions/attest, Sigstore keyless). Every deployment, including production
-# and rollbacks, verifies that attestation first and refuses images CI did not build.
+# Supply chain: this workflow never pushes or signs images. It resolves the commit's ECR tags to
+# digests once, verifies their build provenance (signed by _publish.yml for main at that commit),
+# and deploys those exact digests. Unverified images are refused in every environment.
 
 name: Deploy
 
@@ -23,10 +23,6 @@ on:
       image_tag:
         type: string
         required: true
-      push_images:
-        description: Push the images from this run's artifacts to ECR first.
-        type: boolean
-        default: false
   workflow_dispatch:
     inputs:
       environment:
@@ -35,7 +31,7 @@ on:
         options: [staging, production]
         required: true
       image_tag:
-        description: Full commit SHA to deploy (its images must already be in ECR)
+        description: Full commit SHA to deploy (published by CI on main)
         type: string
         required: true
 
@@ -45,29 +41,29 @@ jobs:
   deploy:
     name: Deploy to ${{ inputs.environment }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    # One deployment per environment at a time; a newer one waits instead of interrupting.
+    timeout-minutes: 60
+    # One deployment per environment at a time, never interrupted. `queue: max` keeps every waiting
+    # deployment (up to 100, first in, first out) instead of GitHub's default of replacing the one
+    # pending deployment with the newest. Automatic deployments then skip any commit older than what
+    # the environment already runs (ecs-deploy.sh), so main only ever moves forward.
+    # actionlint 1.7.12 doesn't know `queue` yet: .github/actionlint.yaml ignores that one message.
     concurrency:
       group: deploy-${{ inputs.environment }}
       cancel-in-progress: false
+      queue: max
     environment:
       name: ${{ inputs.environment }}
       url: ${{ vars.APP_URL }}
     permissions:
       contents: read
-      id-token: write # OIDC token for AWS, and for the Sigstore signing certificate
-      attestations: write # create (staging push) and read (every deployment) build provenance
+      id-token: write # OIDC token for AWS
+      attestations: read # read the images' build provenance
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Full history: an automatic deployment checks that it moves main forward.
+          fetch-depth: 0
           persist-credentials: false
-
-      - name: Download tested images
-        if: inputs.push_images
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: "*-image-${{ inputs.image_tag }}"
-          path: ${{ runner.temp }}/images
 
       - name: AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
@@ -79,21 +75,8 @@ jobs:
           role-session-name: github-deploy-${{ github.run_id }}
           role-duration-seconds: 3600
 
-      # Build once: push the images CI built and tested, never rebuild them.
-      - name: Push tested images to ECR
-        if: inputs.push_images
-        env:
-          IMAGE_TAG: ${{ inputs.image_tag }}
-          ARTIFACT_DIR: ${{ runner.temp }}/images
-        run: .github/scripts/ecr-push-images.sh "$IMAGE_TAG" "$ARTIFACT_DIR"
-
-      - name: Sign build provenance
-        if: inputs.push_images
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-checksums: ${{ runner.temp }}/image-digests.txt
-
       - name: Verify image provenance
+        id: verify
         env:
           IMAGE_TAG: ${{ inputs.image_tag }}
           GH_TOKEN: ${{ github.token }}
@@ -103,10 +86,14 @@ jobs:
         env:
           ENVIRONMENT: ${{ inputs.environment }}
           IMAGE_TAG: ${{ inputs.image_tag }}
+          BACKEND_IMAGE_DIGEST: ${{ steps.verify.outputs.backend-digest }}
+          FRONTEND_IMAGE_DIGEST: ${{ steps.verify.outputs.frontend-digest }}
+          DEPLOY_MODE: ${{ github.event_name == 'workflow_dispatch' && 'manual' || 'automatic' }}
         run: .github/scripts/ecs-deploy.sh "$ENVIRONMENT" "$IMAGE_TAG"
 
       # End to end through CloudFront: the SPA is served, and /api reaches a backend that enforces
-      # authentication (401 without a token).
+      # authentication (401 without a token). ECS already reported both services healthy, so a
+      # failure here is not rolled back automatically: see docs/ci-cd/CD-ARCHITECTURE.md#recovery.
       - name: Verify the public URL
         if: vars.APP_URL != ''
         env:
@@ -114,14 +101,14 @@ jobs:
         run: |
           set -euo pipefail
           for attempt in 1 2 3 4 5 6; do
-            page=$(curl -s -o /dev/null -w '%{http_code}' "$APP_URL/")
-            api=$(curl -s -o /dev/null -w '%{http_code}' "$APP_URL/api/users/me")
+            page=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$APP_URL/" || true)
+            api=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$APP_URL/api/users/me" || true)
             echo "attempt $attempt: / → $page, /api/users/me → $api"
             if [[ "$page" == 200 && "$api" == 401 ]]; then
-              echo "| public URL | $APP_URL | ✅ page 200, API 401 without token |" >> "$GITHUB_STEP_SUMMARY"
+              echo "| public URL | $APP_URL | | ✅ page 200, API 401 without token |" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             sleep 10
           done
-          echo "::error title=Public URL check failed::$APP_URL did not answer as expected (page 200, API 401)."
+          echo "::error title=Public URL check failed::$APP_URL did not answer as expected (page 200, API 401). ECS reports the services healthy; see docs/ci-cd/CD-ARCHITECTURE.md#recovery."
           exit 1
