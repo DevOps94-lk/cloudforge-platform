@@ -7,8 +7,8 @@ An index for maintainers. The design and the reasons behind it are in
 | Workflow | Runs on | What it does | Blocks merges? |
 |---|---|---|---|
 | [`ci.yml`](ci.yml) | PR to `main`, push to `main`, manual | Entry point: change detection, calls the `_*.yml` checks below, the `ci-required` gate; on `main` also `publish` and `deploy-staging` | **Yes** (`ci-required`) |
-| [`_backend.yml`](_backend.yml) | Called by `ci.yml` | `./mvnw verify`: unit + integration tests, jar | through `ci-required` |
-| [`_frontend.yml`](_frontend.yml) | Called by `ci.yml` | Typecheck, lint, tests, production build | through `ci-required` |
+| `backend` job in [`ci.yml`](ci.yml) | Selected by change detection | `./mvnw verify`: unit + integration tests, jar | through `ci-required` |
+| `frontend` job in [`ci.yml`](ci.yml) | Selected by change detection | Typecheck, lint, tests, production build | through `ci-required` |
 | [`_images.yml`](_images.yml) | Called by `ci.yml` | Docker build, SBOM, Trivy image scan, smoke test, per component | through `ci-required` |
 | [`_security.yml`](_security.yml) | Called by `ci.yml` | Gitleaks, Dependency review, Trivy repo scan | through `ci-required` |
 | [`_workflow-lint.yml`](_workflow-lint.yml) | Called by `ci.yml` | actionlint, shellcheck, zizmor, script tests (`.github/scripts/tests/run-tests.sh`) | through `ci-required` |
@@ -52,7 +52,7 @@ its signature is what every deployment trusts.
 
 | Action | Used by | What it does | Outputs |
 |---|---|---|---|
-| [`setup-backend`](../actions/setup-backend/action.yml) | `_backend.yml`, `_security.yml` (trivy), `security-scheduled.yml` | Temurin JDK 21, Maven's HTTP retry settings (`MAVEN_ARGS`) and **restore** of the Maven cache. Only `_backend.yml` saves the cache | `cache-hit`, `cache-key`, `cache-paths` |
+| [`setup-backend`](../actions/setup-backend/action.yml) | the backend job in `ci.yml`, `_security.yml` (trivy), `security-scheduled.yml` | Temurin JDK 21, Maven's HTTP retry settings (`MAVEN_ARGS`) and **restore** of the Maven cache. Only the backend job in `ci.yml` saves the cache | `cache-hit`, `cache-key`, `cache-paths` |
 
 ## Scripts (`.github/scripts/`)
 
@@ -62,7 +62,7 @@ Logic longer than a few lines lives here, so it can run locally and is checked b
 |---|---|---|
 | `maven-resolve-with-retry.sh` | `_security.yml`, `security-scheduled.yml` | `./mvnw test-compile` (fills `~/.m2` for the offline Trivy scan) with waits for Maven Central rate limits |
 | `smoke-test-backend-image.sh`, `smoke-test-frontend-image.sh` | `_images.yml` | Run the image hardened (read-only, non-root, no capabilities) and check it answers |
-| `ecr-push-images.sh` | `_publish.yml` | Push the tested image tars to ECR and check the pushed manifest is the tested image; reuse an existing tag only if its provenance verifies |
+| `ecr-push-images.sh` | `_publish.yml` | Push the tested image tars to ECR and check the pushed manifest is the tested image; recover unsigned tags only when independently pushing the tested tar reproduces the exact digest |
 | `verify-image-provenance.sh` | `_publish.yml`, `deploy.yml` | Resolve both tags to digests once, `gh attestation verify` them (signer `_publish.yml`, `main`, exact commit); output the digests |
 | `ecs-deploy.sh` | `deploy.yml` | Register task definitions pinned by digest, roll out backend then frontend, restore updated services on failure |
 | `lib/ecr.sh` | the three scripts above | Shared helpers: ECR digest lookup (only "image not found" counts as missing), manifest IDs, provenance verification |

@@ -4,7 +4,7 @@
 # throwaway state directory, so success AND failure paths (access denied, missing images,
 # unverified images, ECS rollbacks, timeouts …) can be exercised.
 #
-#   .github/scripts/tests/run-tests.sh        (from the repository root; needs bash, git, jq)
+#   .github/scripts/tests/run-tests.sh        (from the repository root; needs bash, git, jq, openssl)
 #
 # Runs in CI in _workflow-lint.yml.
 set -euo pipefail
@@ -34,6 +34,11 @@ S="$MOCK_STATE"
 arg() { local key="$1"; shift; while (($#)); do if [[ "$1" == "$key" ]]; then echo "$2"; return; fi; shift; done; }
 echo "aws $*" >>"$S/calls"
 case "$1 $2" in
+  "ssm put-parameter")
+    f="$S/receipt-$(basename "$(arg --name "$@")")"
+    [[ ! -f "$f" ]] || exit 254
+    arg --value "$@" >"$f" ;;
+  "ssm get-parameter") cat "$S/receipt-$(basename "$(arg --name "$@")")" ;;
   "sts get-caller-identity") echo 123456789012 ;;
   "ecr get-login-password") echo mock-password ;;
   "ecr describe-images")
@@ -277,6 +282,32 @@ push "push: an invalid digest from ECR fails" nonzero
 expect_output "Invalid image digest"
 done_test
 
+new_state
+in_ecr cloudforge-backend "$SHA" "$D_BACKEND"
+in_ecr cloudforge-frontend "$SHA" "$D_FRONTEND" cloudforge-frontend "$SHA"
+artifact backend "sha256:$(hex 11)" "$SHA"
+echo "$D_BACKEND" >"$MOCK_STATE/push-digest-cloudforge-backend"
+push "retry: an independent push reproduces the interrupted manifest" 0
+expect_file "$RUNNER_TEMP/image-digests.txt" "$(hex 1)  cloudforge-backend"
+done_test
+
+echo "sha256:$(hex 99)" >"$MOCK_STATE/push-digest-cloudforge-backend"
+push "retry: a different manifest is refused" nonzero
+expect_output "differs from the tested manifest"
+done_test
+
+new_state
+receipt() {
+  run "$1" "$2" env IMAGE_TAG="$SHA" BACKEND="$D_BACKEND" FRONTEND="${4:-$D_FRONTEND}" \
+    bash "$scripts/staging-receipt.sh" "$3"
+}
+receipt "promotion: unstaged release is refused" nonzero check; done_test
+receipt "promotion: staging records a successful release" 0 record; done_test
+receipt "promotion: staging can retry the same release" 0 record; done_test
+receipt "promotion: production accepts the staged pair" 0 check; done_test
+receipt "promotion: production rejects a different pair" nonzero check "$D_BACKEND"; done_test
+receipt "promotion: staging cannot overwrite an existing receipt" nonzero record "$D_BACKEND"; done_test
+
 # ---- verify-image-provenance.sh ---------------------------------------------------------------------
 verify() { run "$1" "$2" "$scripts/verify-image-provenance.sh" "$SHA"; }
 
@@ -343,6 +374,18 @@ expect_file "$MOCK_STATE/updates" "frontend arn:aws:ecs:ap-south-1:123456789012:
 expect_file "$GITHUB_STEP_SUMMARY" "✅ healthy"
 done_test
 
+# Simulate cancellation after the backend completed. A retry must finish the frontend.
+new_state; ecs_world
+active="$MOCK_STATE/td/by-arn/cloudforge-staging-backend:1"
+jq --arg d "$D_BACKEND" '.taskDefinition.containerDefinitions[0].image |= (split(":")[0] + "@" + $d)' \
+  "$active" >"$MOCK_STATE/backend-active"
+mv "$MOCK_STATE/backend-active" "$active"
+in_ecr cloudforge-backend "$SHA" "$D_BACKEND"
+deploy "retry: resume after a backend-only rollout" 0 DEPLOY_MODE=automatic
+expect_no_call "update-service --cluster cloudforge-staging --service backend"
+expect_file "$MOCK_STATE/updates" "frontend arn"
+done_test
+
 new_state; ecs_world; rm -rf "$MOCK_STATE/ecs/frontend"
 deploy "deploy: a missing service fails before any change" nonzero
 expect_output "ECS service not found"
@@ -401,6 +444,7 @@ second=$(git -C "$history" rev-parse HEAD)
 new_state; ecs_world "$second"
 SHA_SAVED="$SHA"; SHA="$first"
 ( cd "$history" && deploy "deploy: automatic mode never moves back to an older commit" 0 DEPLOY_MODE=automatic
+  expect_file "$GITHUB_OUTPUT" "superseded=true"
   expect_output "already runs $second, which is newer than $first"
   expect_no_call "register-task-definition"
   done_test

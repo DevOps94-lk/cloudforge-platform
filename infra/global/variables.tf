@@ -19,9 +19,3 @@ variable "create_github_oidc_provider" {
   type        = bool
   default     = true
 }
-
-variable "images_to_keep" {
-  description = "Images kept per repository. Older ones are deleted; keep enough to roll back."
-  type        = number
-  default     = 30
-}

@@ -1,7 +1,7 @@
 # Java 21, Maven's HTTP retry settings and the shared Maven cache, for every job that runs ./mvnw.
-# Used by: _backend.yml, _security.yml (trivy) and security-scheduled.yml (dependencies-full).
+# Used by: the backend job in ci.yml, _security.yml (trivy) and security-scheduled.yml (dependencies-full).
 #
-# This action only RESTORES the cache. The _backend.yml job is the only one that saves it,
+# This action only RESTORES the cache. The backend job in ci.yml is the only one that saves it,
 # because `./mvnw verify` downloads every plugin and test dependency, while the other jobs only
 # resolve runtime dependencies. If those jobs saved too, the faster one would save an incomplete
 # cache first (cache entries can't be overwritten), and every backend run would download all
