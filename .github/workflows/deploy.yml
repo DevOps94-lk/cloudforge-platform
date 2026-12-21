@@ -82,7 +82,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/verify-image-provenance.sh "$IMAGE_TAG"
 
+      - name: Check that this image pair passed staging
+        if: inputs.environment == 'production'
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          BACKEND: ${{ steps.verify.outputs.backend-digest }}
+          FRONTEND: ${{ steps.verify.outputs.frontend-digest }}
+        run: bash .github/scripts/staging-receipt.sh check
+
       - name: Deploy
+        id: rollout
         env:
           ENVIRONMENT: ${{ inputs.environment }}
           IMAGE_TAG: ${{ inputs.image_tag }}
@@ -95,11 +104,12 @@ jobs:
       # authentication (401 without a token). ECS already reported both services healthy, so a
       # failure here is not rolled back automatically: see docs/ci-cd/CD-ARCHITECTURE.md#recovery.
       - name: Verify the public URL
-        if: vars.APP_URL != ''
+        if: steps.rollout.outputs.superseded != 'true' && (inputs.environment == 'staging' || vars.APP_URL != '')
         env:
           APP_URL: ${{ vars.APP_URL }}
         run: |
           set -euo pipefail
+          : "${APP_URL:?Configure APP_URL before staging can qualify a release}"
           for attempt in 1 2 3 4 5 6; do
             page=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$APP_URL/" || true)
             api=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$APP_URL/api/users/me" || true)
@@ -112,3 +122,12 @@ jobs:
           done
           echo "::error title=Public URL check failed::$APP_URL did not answer as expected (page 200, API 401). ECS reports the services healthy; see docs/ci-cd/CD-ARCHITECTURE.md#recovery."
           exit 1
+
+
+      - name: Record the image pair that passed staging
+        if: inputs.environment == 'staging' && steps.rollout.outputs.superseded != 'true'
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          BACKEND: ${{ steps.verify.outputs.backend-digest }}
+          FRONTEND: ${{ steps.verify.outputs.frontend-digest }}
+        run: bash .github/scripts/staging-receipt.sh record

@@ -42,6 +42,9 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo --entrypoint shellcheck "$ACTIONLINT_IMAGE" \
             -x .github/scripts/*.sh .github/scripts/lib/*.sh .github/scripts/tests/*.sh
 
+      - name: Change detection tests
+        run: python3 .github/scripts/tests/test_classify_changes.py
+
       - name: Script tests
         run: .github/scripts/tests/run-tests.sh
 

@@ -4,8 +4,8 @@
 #
 #   1. download the image tars _images.yml uploaded in this run (download-artifact checks their digest)
 #   2. ecr-push-images.sh: push each as cloudforge-<component>:<commit-sha>, and check that the
-#      registry manifest is exactly the tested image; an existing tag is reused only if its
-#      provenance already verifies
+#      registry manifest is exactly the tested image; a retry signs an existing digest only if
+#      an independent push of the trusted artifact reproduces it
 #   3. actions/attest: SLSA build provenance for the pushed manifest digests, signed with a
 #      short-lived Sigstore certificate whose identity is THIS reusable workflow on refs/heads/main
 #   4. verify-image-provenance.sh: check the result exactly as every deployment will

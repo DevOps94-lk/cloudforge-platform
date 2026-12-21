@@ -149,6 +149,19 @@ deploy_component() {
   service=$(describe_service "$component") || return 1
   previous[$component]=$(jq -r '.taskDefinition' <<<"$service") || return 1
 
+  # Resume a partially completed rollout. Manual runs still pick up new Terraform revisions.
+  if [[ "$mode" == automatic ]]; then
+    td=$(aws_call "describe active task definition" ecs describe-task-definition \
+      --task-definition "${previous[$component]}" --output json) || return 1
+    if jq -e --arg name "$component" --arg image "$image" \
+        '[.taskDefinition.containerDefinitions[] | select(.name == $name) | .image] == [$image]' \
+        >/dev/null <<<"$td"; then
+      wait_for_rollout "$component" "${previous[$component]}" || return 1
+      echo "| $component | \`$tag\` | \`${digest[$component]}\` | already healthy |" >>"$summary"
+      return 0
+    fi
+  fi
+
   td=$(aws_call "describe-task-definition $family" ecs describe-task-definition \
     --task-definition "$family" --include TAGS --output json) || return 1
   count=$(jq --arg name "$component" '[.taskDefinition.containerDefinitions[] | select(.name == $name)] | length' <<<"$td") || return 1
@@ -225,15 +238,11 @@ rollback() {
 # Automatic deployments only move forward along main's history.
 if [[ "$mode" == automatic ]]; then
   current=$(running_commit) || exit 1
-  if [[ "$current" == "$tag" ]]; then
-    echo "$environment already runs $tag; nothing to deploy."
-    echo "| all | \`$tag\` | | ⏭️ already running |" >>"$summary"
-    exit 0
-  fi
-  if [[ -n "$current" ]] && git cat-file -e "$current^{commit}" 2>/dev/null \
+  if [[ -n "$current" && "$current" != "$tag" ]] && git cat-file -e "$current^{commit}" 2>/dev/null \
       && git merge-base --is-ancestor "$tag" "$current"; then
     echo "::notice title=Deployment skipped::$environment already runs $current, which is newer than $tag."
     echo "| all | \`$tag\` | | ⏭️ superseded by \`$current\` |" >>"$summary"
+    echo "superseded=true" >>"${GITHUB_OUTPUT:-/dev/null}"
     exit 0
   fi
 fi

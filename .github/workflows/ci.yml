@@ -1,11 +1,10 @@
 # CloudForge CI: validates every pull request to main and re-validates + builds every push to main.
 # Architecture, policies and local equivalents: docs/ci-cd/CI-ARCHITECTURE.md
 #
-# This file is the only entry point. It decides WHAT runs (changes), calls one reusable workflow per
-# concern, and turns their results into ONE required status check, "ci-required":
+# This file is the only entry point. It decides WHAT runs (changes), runs the component jobs and reusable checks, and turns their results into ONE required status check, "ci-required":
 #
-#   changes ──┬─► backend    _backend.yml        build, unit + integration tests
-#             ├─► frontend   _frontend.yml       typecheck, lint, tests, build
+#   changes ──┬─► backend    ci.yml              build, unit + integration tests
+#             ├─► frontend   ci.yml              typecheck, lint, tests, build
 #             ├─► images     _images.yml         Docker build, SBOM, Trivy image scan, smoke test
 #             ├─► terraform  _terraform.yml      fmt, init without backend, validate (infra/)
 #             ├─► security   _security.yml       Gitleaks, Dependency review, Trivy repo scan
@@ -75,69 +74,149 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.sha }}
-        run: |
-          full() {
-            echo "Full validation: $1"
-            # Terraform follows the diff when there is one; without a diff, validate it too.
-            { echo "backend=true"; echo "frontend=true"; echo 'images=["backend","frontend"]'; echo "terraform=${terraform:-true}"; } >> "$GITHUB_OUTPUT"
-            exit 0
-          }
-          case "$EVENT_NAME" in
-            pull_request) range="$BASE_SHA...$HEAD_SHA" ;;
-            push)
-              # A new branch or a force push has no usable "before" commit.
-              if [[ -z "$PUSH_BEFORE" || "$PUSH_BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
-                full "no previous commit to compare with"
-              fi
-              range="$PUSH_BEFORE..$PUSH_AFTER" ;;
-            *) full "manual run" ;;
-          esac
-          changed=$(git diff --name-only "$range")
-          echo "Changed files ($range):"
-          while IFS= read -r file; do echo "  $file"; done <<<"$changed"
-          # CI definitions affect every job, so a workflow change re-runs both stacks.
-          shared='^(\.github/workflows/|\.github/actions/|\.github/scripts/)'
-          # Terraform is validated whenever infrastructure code (or CI) changes, on PRs and on main.
-          terraform=false
-          if grep -qE "^infra/|$shared" <<<"$changed"; then terraform=true; fi
-          echo "terraform=$terraform"
-          # On main every application change rebuilds and deploys BOTH images (a deployment needs both
-          # images of the commit). Docs- or Terraform-only merges were fully tested in their pull
-          # request and change no image, so only the cheap security checks run and nothing deploys.
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            if grep -qE "^(backend|frontend)/|$shared" <<<"$changed"; then
-              full "application or CI change on main"
-            fi
-            echo "No application or CI change: build, tests, images and deployment are skipped."
-            { echo "backend=false"; echo "frontend=false"; echo 'images=[]'; echo "terraform=$terraform"; } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          backend=false; frontend=false
-          if grep -qE "^backend/|$shared" <<<"$changed"; then backend=true; fi
-          if grep -qE "^frontend/|$shared" <<<"$changed"; then frontend=true; fi
-          images=$(jq -cn --argjson b "$backend" --argjson f "$frontend" \
-            '[if $b then "backend" else empty end, if $f then "frontend" else empty end]')
-          echo "backend=$backend frontend=$frontend images=$images"
-          { echo "backend=$backend"; echo "frontend=$frontend"; echo "images=$images"; echo "terraform=$terraform"; } >> "$GITHUB_OUTPUT"
+        run: python3 .github/scripts/classify_changes.py
 
   # ---------------------------------------------------------------------------------------------
-  # The checks, one reusable workflow per concern. Each file documents its own jobs.
+  # Component jobs run independently after change detection.
   # ---------------------------------------------------------------------------------------------
   backend:
-    name: Backend
+    name: Backend / Build and test
     needs: changes
     if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
-    uses: ./.github/workflows/_backend.yml # zizmor: ignore[self-repository]
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # JDK, Maven retry settings and the Maven cache (restore only). This job is the only one that
+      # SAVES the cache: see .github/actions/setup-backend for why.
+      - uses: ./.github/actions/setup-backend # zizmor: ignore[self-repository]
+        id: setup
+
+      - name: Build and test (./mvnw verify)
+        run: ./mvnw --batch-mode --no-transfer-progress verify
+
+      # Saved even when tests fail, so a red build never throws the downloads away.
+      - name: Save Maven cache
+        if: ${{ !cancelled() && steps.setup.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.cache-paths }}
+          key: ${{ steps.setup.outputs.cache-key }}
+
+      - name: Upload test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-test-reports-${{ github.sha }}
+          path: |
+            backend/target/surefire-reports/
+            backend/target/failsafe-reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Record build metadata
+        if: github.event_name == 'push'
+        env:
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          jq -n --arg sha "$SHA" --arg ref "$REF" --arg run "$RUN_ID" \
+            --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg java "$(java -version 2>&1 | head -1)" \
+            '{component:"backend", commit:$sha, ref:$ref, run_id:$run, built_at:$built, java:$java}' \
+            > target/build-info.json
+          cat target/build-info.json
+
+      - name: Upload backend jar
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-jar-${{ github.sha }}
+          path: |
+            backend/target/*.jar
+            backend/target/build-info.json
+          if-no-files-found: error
+          retention-days: 30
 
   frontend:
-    name: Frontend
+    name: Frontend / Typecheck, lint, tests, build
     needs: changes
     if: needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
-    uses: ./.github/workflows/_frontend.yml # zizmor: ignore[self-repository]
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies (npm ci)
+        run: npm ci --no-audit --no-fund
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Unit tests
+        # github-actions reporter: failing tests become annotations on the PR/commit, readable
+        # without opening the job log.
+        run: >-
+          npm run test:run -- --reporter=default --reporter=github-actions
+          --reporter=junit --outputFile.junit=reports/junit.xml
+
+      - name: Production build
+        run: npm run build
+
+      - name: Upload test report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frontend-test-report-${{ github.sha }}
+          path: frontend/reports/junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Record build metadata
+        if: github.event_name == 'push'
+        env:
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          jq -n --arg sha "$SHA" --arg ref "$REF" --arg run "$RUN_ID" \
+            --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg node "$(node --version)" \
+            '{component:"frontend", commit:$sha, ref:$ref, run_id:$run, built_at:$built, node:$node}' \
+            > dist/build-info.json
+          cat dist/build-info.json
+
+      - name: Upload production bundle
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frontend-dist-${{ github.sha }}
+          path: frontend/dist/
+          if-no-files-found: error
+          retention-days: 30
 
   images:
     name: Image

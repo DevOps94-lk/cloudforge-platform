@@ -10,10 +10,8 @@
 #                        is this commit's build, push it as cloudforge-<component>:<commit-sha>, then
 #                        check that the registry's manifest is exactly the loaded image. Its digest is
 #                        written to $RUNNER_TEMP/image-digests.txt for the attestation step.
-#   tag already in ECR   tags are immutable, so it can't be pushed again (a re-run). It is reused ONLY
-#                        if it already carries valid provenance for this commit from this repository's
-#                        _publish.yml; otherwise the script fails. An existing image never gets new
-#                        provenance, because nothing proves it is the image CI tested.
+#   existing tag         reuse a verified image, or independently push this run's artifact under a
+#                        retry tag and require the identical top-level digest before signing.
 #
 # image-digests.txt uses the `sha256sum` format that actions/attest's subject-checksums expects
 # ("<hex>  <name>"). Subject names leave out the registry host, so the AWS account ID is not
@@ -40,7 +38,7 @@ aws ecr get-login-password | docker login --username AWS --password-stdin "$regi
 
 # push_tested_image <component>: prints the pushed manifest digest.
 push_tested_image() {
-  local component="$1" repo="cloudforge-$1" tar local_ref revision image_id digest
+  local component="$1" repo="cloudforge-$1" push_tag="${2:-$tag}" tar local_ref revision image_id digest
   tar="$artifact_dir/$component-image-$tag/image.tar"
   local_ref="$repo:ci-$tag"
   [[ -f "$tar" ]] || { echo "::error title=Missing image artifact::$tar not found. The images job must upload it for pushes to main." >&2; return 1; }
@@ -54,10 +52,10 @@ push_tested_image() {
   [[ "$revision" == "$tag" ]] \
     || { echo "::error title=Wrong image artifact::$local_ref was built from '$revision', not $tag" >&2; return 1; }
 
-  docker tag "$local_ref" "$registry/$repo:$tag" || return 1
-  docker push "$registry/$repo:$tag" >&2 || { echo "::error title=docker push failed::Could not push $repo:$tag" >&2; return 1; }
+  docker tag "$local_ref" "$registry/$repo:$push_tag" || return 1
+  docker push "$registry/$repo:$push_tag" >&2 || { echo "::error title=docker push failed::Could not push $repo:$push_tag" >&2; return 1; }
 
-  digest=$(ecr_image_digest "$repo" "$tag") || return 1
+  digest=$(ecr_image_digest "$repo" "$push_tag") || return 1
   # Bind the registry digest to the tested image: the image ID of what was loaded must be one of the
   # digests that identify the pushed manifest (its config, or the manifest/index itself).
   if ! ecr_image_ids "$repo" "$digest" | grep -qxF "$image_id"; then
@@ -77,8 +75,19 @@ for component in backend frontend; do
         echo "$repo:$tag is already in ECR with valid provenance (re-run): reusing $digest"
         continue
       fi
-      echo "::error title=Unverified existing image::$repo:$tag already exists in ECR but has no valid provenance for this commit. Tags are immutable and an unverified image is never re-attested: investigate how it got there, delete the tag (an ECR administrator), then re-run."
-      exit 1
+      # Independently push the trusted artifact under a fresh immutable tag. Only
+      # the identical top-level manifest (including every layer/platform) may be signed.
+      echo "Checking unverified existing image against the CI artifact"
+      candidate="retry-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$RANDOM"
+      tested=$(push_tested_image "$component" "$candidate") || {
+        echo "::error title=Unverified existing image::Could not establish artifact identity for $repo:$tag"
+        exit 1
+      }
+      if [[ "$tested" != "$digest" ]]; then
+        echo "::error title=Unverified existing image::$repo:$tag differs from the tested manifest"
+        exit 1
+      fi
+      echo "${digest#sha256:}  $repo" >>"$digests"
       ;;
     3)
       digest=$(push_tested_image "$component")

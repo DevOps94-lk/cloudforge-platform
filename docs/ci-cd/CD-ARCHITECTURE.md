@@ -49,9 +49,7 @@ a deployment, so no deployment record is created.
    - **Tag does not exist:** `docker load`, check the image's `org.opencontainers.image.revision` label is the
      commit, push as `cloudforge-<component>:<sha>`, then check the registry manifest (or, for an index, one
      of its manifests) is the exact image that was smoke-tested. Its digest goes into the list to sign.
-   - **Tag already exists** (a re-run): reused **only if its provenance already verifies** for this commit.
-     Otherwise the run fails: tags are immutable, and an unverified image is never signed after the fact.
-     An ECR administrator must delete the tag, then re-run.
+   - **Tag already exists** (a re-run): reuse verified provenance. If signing was interrupted, independently push the tested artifact with a fresh retry tag. Sign only if the top-level registry manifest digest exactly matches the immutable commit tag.
    - **Any other ECR error** (permissions, throttling, network): fails with AWS's message. It is never
      mistaken for "image not found".
 3. **Sign** (`actions/attest`): one SLSA build provenance attestation over the digests pushed by this run,
@@ -116,6 +114,8 @@ read and run on its own.
 4. **Public check.** When the environment variable `APP_URL` is set: through CloudFront, `/` must answer 200 and
    `/api/users/me` must answer 401. That proves both routes and that authentication is on.
 
+Staging requires APP_URL. After both services and the public smoke check pass, the staging role writes a create-only SSM parameter at /cloudforge/staging/releases/<sha> containing both verified digests. Superseded runs skip this step. Production checks that exact pair before updating ECS, including on rollback. Previously published releases must successfully run through staging once to qualify. Apply the global and both environment Terraform roots before enabling the updated pipeline. Parameter Store consumes one standard parameter per staged commit.
+
 The job summary lists every service with its deployed SHA and digest.
 
 ### Automatic and manual mode
@@ -149,7 +149,7 @@ order, and automatic mode skips any that has become older than what staging runs
 | Healthy but wrong (a bug) | Actions → **Deploy** → Run workflow, same environment, the **previous** commit SHA (the job summary of the previous run shows it). Manual mode deploys it even though it is older |
 | Database migration involved | **Not rolled back.** Restoring task definitions leaves migrations applied (the run warns about this). Rolling back code is only safe if migrations followed expand/contract. Never drop or rename a column in the release that stops using it |
 
-ECR keeps the 30 most recent images per repository, so about 30 releases can be rolled back to.
+ECR automatically expires only untagged images. Tagged releases remain available to running tasks and rollbacks, so registry storage grows with releases.
 
 ## One-time GitHub setup (after the AWS infrastructure exists)
 

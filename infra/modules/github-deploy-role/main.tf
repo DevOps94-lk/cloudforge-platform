@@ -38,7 +38,17 @@ resource "aws_iam_role" "this" {
   max_session_duration = 3600
 }
 
+data "aws_region" "current" {}
+
 data "aws_iam_policy_document" "deploy" {
+  statement {
+    sid     = "StagingReleaseReceipts"
+    actions = var.github_environment == "staging" ? ["ssm:GetParameter", "ssm:PutParameter"] : ["ssm:GetParameter"]
+    resources = [
+      "arn:${split(":", var.oidc_provider_arn)[1]}:ssm:${data.aws_region.current.region}:${split(":", var.oidc_provider_arn)[4]}:parameter/cloudforge/staging/releases/*"
+    ]
+  }
+
   statement {
     sid       = "EcrLogin"
     actions   = ["ecr:GetAuthorizationToken"]

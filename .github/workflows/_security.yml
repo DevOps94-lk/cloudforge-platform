@@ -108,7 +108,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # JDK, Maven retry settings and the Maven cache (restore only; _backend.yml saves it).
+      # JDK, Maven retry settings and the Maven cache (restore only; the backend job in ci.yml saves it).
       - uses: ./.github/actions/setup-backend # zizmor: ignore[self-repository]
 
       - name: Resolve Maven dependencies

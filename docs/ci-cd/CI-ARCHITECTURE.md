@@ -13,19 +13,17 @@ Five GitHub Actions workflows (an index for maintainers: [`.github/workflows/REA
 
 | Workflow | Triggers | Purpose | Blocks merges? |
 |---|---|---|---|
-| [`ci.yml`](../../.github/workflows/ci.yml) | PR to `main`, push to `main`, manual | The entry point: detects changes, calls the five `_*.yml` check workflows below, aggregates them into `ci-required`; on `main` also deploys to staging | **Yes**, through `ci-required` |
+| [`ci.yml`](../../.github/workflows/ci.yml) | PR to `main`, push to `main`, manual | The entry point: detects changes, runs the backend and frontend jobs and calls reusable check workflows, aggregates them into `ci-required`; on `main` also deploys to staging | **Yes**, through `ci-required` |
 | [`codeql.yml`](../../.github/workflows/codeql.yml) | PR to `main`, push to `main`, weekly, manual | CodeQL SAST for Java and TypeScript, results in Code scanning | **Yes**, for new high/critical alerts (ruleset, see [CodeQL](#codeql)) |
 | [`deploy.yml`](../../.github/workflows/deploy.yml) | Called by `ci.yml` (staging), manual (production promotion, rollback) | Verifies a commit's published images and deploys their digests to an ECS environment; see [CD-ARCHITECTURE.md](CD-ARCHITECTURE.md) | No (runs after merge) |
 | [`security-scheduled.yml`](../../.github/workflows/security-scheduled.yml) | Weekly, manual | Full-history secret scan, full vulnerability scan to Code scanning, online workflow audits | No (alerts and notifications) |
 | [`scorecard.yml`](../../.github/workflows/scorecard.yml) | Weekly, branch protection change, manual | OpenSSF Scorecard: rates the repository's supply-chain practices, results in Code scanning and on scorecard.dev | No (advisory) |
 
-`ci.yml` calls one **reusable workflow per concern**. They have only a `workflow_call` trigger, so they never run
+The backend and frontend jobs run directly in `ci.yml`. The following workflows are reusable. They have only a `workflow_call` trigger, so they never run
 on their own and are part of `ci-required` through their calling job:
 
 | Called workflow | Calling job in `ci.yml` | Jobs inside |
 |---|---|---|
-| [`_backend.yml`](../../.github/workflows/_backend.yml) | `backend` | Build and test (`./mvnw verify`) |
-| [`_frontend.yml`](../../.github/workflows/_frontend.yml) | `frontend` | Typecheck, lint, tests, build |
 | [`_images.yml`](../../.github/workflows/_images.yml) | `images` | One per component: build, SBOM, Trivy image scan, smoke test |
 | [`_security.yml`](../../.github/workflows/_security.yml) | `security` | `secrets` (Gitleaks), `dependency-review`, `trivy` |
 | [`_terraform.yml`](../../.github/workflows/_terraform.yml) | `terraform` | `terraform fmt -check`; `init -backend=false -lockfile=readonly` and `validate` for `bootstrap`, `global`, `envs/staging`, `envs/production` |
@@ -44,8 +42,7 @@ image smoke tests, the Maven download retry, the ECR push, the image provenance 
 
 **Where logic lives.** Workflow YAML only wires jobs together. Anything longer than a few lines is a script in
 `.github/scripts/` (runnable and testable locally, checked by ShellCheck), and steps repeated across jobs are a
-composite action in `.github/actions/`. Each concern has its own reusable workflow, but they are all **called
-from `ci.yml`** rather than triggered on their own: `ci-required` can only `needs:` jobs of its own workflow, so
+composite action in `.github/actions/`. Reusable checks are called from `ci.yml` because `ci-required` can only `needs:` jobs of its own workflow, so
 separately triggered workflows would each need their own required check.
 
 ### Pull request pipeline
@@ -58,7 +55,7 @@ flowchart TD
     PR --> T[trivy<br/>deps, Dockerfiles, Terraform]
     PR --> W[workflows<br/>actionlint, zizmor, script tests]
     C -->|infra/** or workflows changed| TF[terraform<br/>fmt + validate]
-    PR -.-> Q[CodeQL<br/>separate workflow, advisory]
+    PR -.-> Q[CodeQL<br/>separate workflow, merge ruleset]
 
     C -->|backend/** or workflows changed| B[backend<br/>./mvnw verify]
     C -->|frontend/** or workflows changed| F[frontend<br/>npm ci, typecheck, lint, test, build]
@@ -93,8 +90,8 @@ signing or attestation permission.
 | Job (calling job → file) | What it does | Runs when |
 |---|---|---|
 | `changes` | `git diff base...head` to decide whether backend and/or frontend changed, and which images to build | always |
-| `backend` → `_backend.yml` | Java 21 (Temurin) + Maven wrapper: `./mvnw verify` | backend or CI files changed; on `main`, any application or CI change |
-| `frontend` → `_frontend.yml` | Node from `.nvmrc`: `npm ci`, `typecheck`, `lint`, `test:run`, `build` | frontend or CI files changed; on `main`, any application or CI change |
+| `backend` in `ci.yml` | Java 21 (Temurin) + Maven wrapper: `./mvnw verify` | backend or CI files changed; on `main`, any application or CI change |
+| `frontend` in `ci.yml` | Node from `.nvmrc`: `npm ci`, `typecheck`, `lint`, `test:run`, `build` | frontend or CI files changed; on `main`, any application or CI change |
 | `images` → `_images.yml` (matrix: `backend`, `frontend`) | Builds the component's production image from its `Dockerfile`, scans the built image with Trivy, generates a CycloneDX SBOM and runs the smoke test (section 4a) | same conditions as the component's job |
 | `security` → `_security.yml`: `secrets` | Gitleaks on the commits the PR/push adds | always |
 | `security` → `_security.yml`: `dependency-review` | Blocks PRs that **add** a dependency with a HIGH/CRITICAL advisory | pull requests (skipped on pushes; `security` still succeeds) |

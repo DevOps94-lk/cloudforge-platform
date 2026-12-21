@@ -47,6 +47,16 @@ npm run check      # typecheck, lint, tests and production build
 
 Details: [frontend setup](docs/frontend/frontend-setup.md).
 
+## Checking pipeline changes locally
+
+Run `python .github/scripts/tests/test_classify_changes.py` from the repository root
+to exercise changed-path selection with real Git moves. It also runs from PowerShell.
+For publish, promotion, and rollout changes, run `bash .github/scripts/tests/run-tests.sh`
+in Linux with Bash, Git, jq, and OpenSSL installed. On Windows, use a Linux checkout in WSL for this
+suite. The tests use local mocks for AWS, Docker, and GitHub.
+See the [local CI commands](docs/ci-cd/CI-ARCHITECTURE.md#11-running-the-checks-locally)
+for workflow linting and component checks.
+
 ## Documentation
 - [Architecture overview](docs/architecture/overview.md)
 - [Implementation plan](docs/implementation-plan.md)

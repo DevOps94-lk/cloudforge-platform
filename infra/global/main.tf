@@ -66,16 +66,6 @@ resource "aws_ecr_lifecycle_policy" "this" {
         }
         action = { type = "expire" }
       },
-      {
-        rulePriority = 2
-        description  = "Keep the most recent images: enough to roll back several releases"
-        selection = {
-          tagStatus   = "any"
-          countType   = "imageCountMoreThan"
-          countNumber = var.images_to_keep
-        }
-        action = { type = "expire" }
-      },
     ]
   })
 }
