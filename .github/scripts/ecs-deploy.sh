@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy one commit's verified images to a CloudForge ECS environment.
+# Deploy one commit's verified images to a CloudForge ECS environment with ECS blue/green.
 #
 #   .github/scripts/ecs-deploy.sh <environment> <commit-sha>
 #
@@ -11,18 +11,39 @@
 #                 commit (an older run that finishes late, or a re-run of an old workflow, is skipped).
 #                 manual (default): Actions → Deploy. Deploys the given commit, older or not
 #                 (production promotion, rollback).
-#   AWS_REGION    and AWS credentials (the GitHub OIDC deploy role).
-#   DEPLOY_ROLLOUT_TIMEOUT (seconds, default 900), DEPLOY_POLL_INTERVAL (seconds, default 15).
+#   APP_URL       public address (CloudFront), required. Checked while the new version is baking: a
+#                 release is complete only after it answered through the real public path.
+#   AWS_REGION    and AWS credentials (the GitHub OIDC deploy role, a 60-minute session).
+#   SMOKE_TEST_EMAIL, SMOKE_TEST_PASSWORD  a dedicated low-privilege user of the environment, for the
+#                 signed-in check. Required for production; without it staging warns and skips that
+#                 check. The password and the session token never reach a command line or the log.
+#   DEPLOY_IGNORE_ACTIVE_ALARMS  true: start even though a deployment alarm is already in ALARM (ECS
+#                 then ignores the alarms for this deployment). Only for deploying a fix by hand.
+#   DEPLOY_TIME_BUDGET (seconds this script may use, default 3000: the credentials last 3600 and the
+#   steps before this one need some), DEPLOY_RECOVERY_RESERVE (seconds of that budget kept for moving
+#   traffic back, default 900), DEPLOY_ROLLOUT_TIMEOUT (seconds until traffic must be on the new
+#   version, default 900), DEPLOY_POLL_INTERVAL (seconds, default 15), DEPLOY_URL_RETRY_DELAY
+#   (seconds, default 10).
 #
-# Terraform owns the cluster, the services and everything in the task definitions except the image.
-# For each service, backend first (a new frontend must never call an older API):
-#   1. take the family's latest task definition (picks up Terraform changes) and its tags
-#   2. register a new revision that differs only in that one container's image
-#   3. update the service and wait until ECS reports the rollout COMPLETED on that revision
-# If a service fails (ECS's circuit breaker rolled it back, the rollout FAILED, timed out, or an AWS
-# call failed), every service this run already changed is put back on its previous revision, and
-# the script fails. Rolling back task definitions does NOT undo database migrations: Flyway
-# migrations must stay backward compatible with the previous release (expand, then contract).
+# Terraform owns the cluster, the services (strategy BLUE_GREEN, bake time, alarms) and everything in
+# the task definitions except the image. The deployment:
+#   0. preflight, before any change: both services are BLUE_GREEN with rollback alarms enabled, no
+#      deployment alarm is already in ALARM, and the bake time fits the time budget
+#   1. backend, then frontend (a new frontend must never call an older API):
+#        register a revision of the family's latest task definition with only the image changed,
+#        update the service, and wait until ECS has moved production traffic to it ("green").
+#        The previous revision ("blue") keeps running: the bake time has started.
+#   2. while both bake, through CloudFront like a user: the page and a JavaScript bundle load, both
+#      /version.json and /api/version name this commit (green answered, not blue), an anonymous
+#      /api/users/me gets 401, and the smoke-test user can sign in and read its own profile
+#   3. wait until ECS ends both deployments (bake time over, blue stopped)
+#   4. confirm both services run exactly the verified digests
+# A retry (cancelled or re-run) follows a deployment an earlier attempt started through to the end
+# as well, so a release is never reported done while ECS could still roll it back.
+# Any failure moves traffic back: a deployment still baking is stopped with ROLLBACK (traffic returns
+# to blue at once); one that already finished is redeployed with its previous revision, followed to
+# the end and checked. ECS also rolls back by itself (circuit breaker, deployment alarm). Database migrations are NOT rolled back:
+# Flyway migrations must stay backward compatible with the previous release (expand, then contract).
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -37,6 +58,43 @@ mode="${DEPLOY_MODE:-manual}"
 [[ "$mode" == automatic || "$mode" == manual ]] || { echo "::error::DEPLOY_MODE must be automatic or manual, got: $mode"; exit 1; }
 rollout_timeout="${DEPLOY_ROLLOUT_TIMEOUT:-900}"
 poll_interval="${DEPLOY_POLL_INTERVAL:-15}"
+url_retry_delay="${DEPLOY_URL_RETRY_DELAY:-10}"
+time_budget="${DEPLOY_TIME_BUDGET:-3000}"
+recovery_reserve="${DEPLOY_RECOVERY_RESERVE:-900}"
+for value in "$rollout_timeout" "$poll_interval" "$url_retry_delay" "$time_budget" "$recovery_reserve"; do
+  [[ "$value" =~ ^[0-9]+$ ]] || { echo "::error::Deployment timings must be whole seconds, got: $value"; exit 1; }
+done
+ignore_alarms="${DEPLOY_IGNORE_ACTIVE_ALARMS:-false}"
+[[ "$ignore_alarms" == true || "$ignore_alarms" == false ]] \
+  || { echo "::error::DEPLOY_IGNORE_ACTIVE_ALARMS must be true or false, got: $ignore_alarms"; exit 1; }
+smoke_email="${SMOKE_TEST_EMAIL:-}"
+smoke_password="${SMOKE_TEST_PASSWORD:-}"
+if [[ -n "$smoke_email" && -z "$smoke_password" ]]; then
+  echo "::error::SMOKE_TEST_EMAIL is set but SMOKE_TEST_PASSWORD is not."
+  exit 1
+fi
+if [[ "$environment" == production && -z "$smoke_email" ]]; then
+  echo "::error::Production needs the smoke-test user (SMOKE_TEST_EMAIL, SMOKE_TEST_PASSWORD): a release is checked with a signed-in user before it counts."
+  exit 1
+fi
+app_url="${APP_URL:-}"
+if [[ -z "$app_url" ]]; then
+  echo "::error::APP_URL must be set: a release is complete only after its public check (and staging qualifies releases for production)."
+  exit 1
+fi
+# Every wait ends before the credentials do. Moving forward may use the budget minus the recovery
+# reserve; moving traffic back may use all of it.
+budget_end=$((SECONDS + time_budget))
+forward_limit() {
+  local limit="$1" left=$((budget_end - recovery_reserve - SECONDS))
+  ((left < limit)) && limit=$left
+  echo $((limit > 0 ? limit : 0))
+}
+recovery_limit() {
+  local limit="$1" left=$((budget_end - SECONDS))
+  ((left < limit)) && limit=$left
+  echo $((limit > 0 ? limit : 0))
+}
 
 components=(backend frontend)
 declare -A digest=([backend]="${BACKEND_IMAGE_DIGEST:-}" [frontend]="${FRONTEND_IMAGE_DIGEST:-}")
@@ -47,8 +105,9 @@ done
 
 cluster="cloudforge-$environment"
 summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
-errfile=$(mktemp)
-trap 'rm -f "$errfile"' EXIT
+work=$(mktemp -d)
+errfile="$work/aws-error"
+trap 'rm -rf "$work"' EXIT
 
 account=$(aws sts get-caller-identity --query Account --output text)
 registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
@@ -77,87 +136,137 @@ describe_service() {
   jq '.services[0]' <<<"$out"
 }
 
-# running_commit: the commit the backend service runs now, or nothing when it can't be told.
-running_commit() {
-  local service td image tags
-  service=$(describe_service backend) || return 1
-  td=$(aws_call "describe-task-definition" ecs describe-task-definition \
-    --task-definition "$(jq -r '.taskDefinition' <<<"$service")" --output json) || return 1
-  image=$(jq -r '.taskDefinition.containerDefinitions[] | select(.name == "backend") | .image' <<<"$td")
-  if [[ "$image" == *@sha256:* ]]; then
-    tags=$(aws_call "describe-images" ecr describe-images --repository-name cloudforge-backend \
-      --image-ids imageDigest="${image##*@}" --query 'imageDetails[0].imageTags' --output json) || return 1
-    jq -r 'map(select(test("^[0-9a-f]{40}$"))) | first // empty' <<<"$tags"
-  elif [[ "${image##*:}" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "${image##*:}"
-  fi
+# deployment_state <deployment-arn>: prints "<status>\t<lifecycle stage>\t<reason>".
+deployment_state() {
+  local out
+  out=$(aws_call "describe-service-deployments" ecs describe-service-deployments \
+    --service-deployment-arns "$1" --output json) || return 1
+  jq -er '.serviceDeployments | if length == 1 then .[0]
+      | "\(.status)\t\(.lifecycleStage // "-")\t\(.statusReason // "" | gsub("[\t\n]"; " "))"
+    else error("not found") end' <<<"$out" 2>/dev/null \
+    || { echo "::error title=Deployment not found::ECS does not know $1" >&2; return 1; }
 }
 
-# wait_for_rollout <service> <task-definition-arn>
-#   0: COMPLETED on that revision with every task running
-#   2: ECS rolled the service back to another revision (deployment circuit breaker)
-#   1: rollout FAILED, timed out, or ECS could not be queried 3 times in a row
-wait_for_rollout() {
-  local service="$1" arn="$2" deadline=$((SECONDS + rollout_timeout)) errors=0 out primary td state running desired
+# wait_for <component> <deployment-arn> <goal>
+#   goal traffic:  production traffic is on the new revision (bake time running, or finished)
+#   goal done:     ECS finished the deployment (SUCCESSFUL)
+#   goal reverted: ECS finished a requested rollback (ROLLBACK_SUCCESSFUL)
+# Returns 0 when reached, 2 when ECS rolled the deployment back (or it was stopped) on its own,
+# 1 on ROLLBACK_FAILED, a timeout, or 3 failed AWS calls in a row.
+wait_for() {
+  local component="$1" arn="$2" goal="$3" timeout="${4:-$rollout_timeout}" deadline errors=0 state status stage reason
+  deadline=$((SECONDS + timeout))
   while ((SECONDS < deadline)); do
-    if ! out=$(describe_service "$service"); then
+    if ! state=$(deployment_state "$arn"); then
       errors=$((errors + 1))
       ((errors < 3)) || return 1
       sleep "$poll_interval"
       continue
     fi
     errors=0
-    primary=$(jq -r '[.deployments[] | select(.status == "PRIMARY")]
-      | if length == 1 then .[0] | "\(.taskDefinition)\t\(.rolloutState // "UNKNOWN")\t\(.runningCount)\t\(.desiredCount)"
-        else "" end' <<<"$out") || return 1
-    if [[ -z "$primary" ]]; then
-      echo "::error title=$service has no primary deployment::ECS reports no single PRIMARY deployment for $cluster/$service." >&2
-      return 1
-    fi
-    IFS=$'\t' read -r td state running desired <<<"$primary"
-    if [[ "$td" != "$arn" ]]; then
-      echo "::error title=$service rolled back::ECS rolled $service back to $td: the new tasks did not become healthy. Check the service events and the /cloudforge/$cluster/$service logs." >&2
-      return 2
-    fi
-    case "$state" in
-      COMPLETED)
-        if [[ "$running" == "$desired" ]]; then
-          return 0
-        fi
-        ;;
-      FAILED)
-        echo "::error title=$service deployment failed::Rollout state FAILED on $arn. Check the service events." >&2
-        return 1
-        ;;
+    IFS=$'\t' read -r status stage reason <<<"$state"
+    case "$goal:$status" in
+      traffic:SUCCESSFUL | done:SUCCESSFUL | reverted:ROLLBACK_SUCCESSFUL) return 0 ;;
+      traffic:IN_PROGRESS)
+        case "$stage" in POST_PRODUCTION_TRAFFIC_SHIFT | BAKE_TIME | CLEAN_UP) return 0 ;; esac ;;
+      *:ROLLBACK_FAILED)
+        echo "::error title=$component rollback failed::$arn: $reason" >&2
+        return 1 ;;
+      traffic:ROLLBACK_* | done:ROLLBACK_* | traffic:STOP* | done:STOP*)
+        echo "::error title=$component rolled back by ECS::$status ($reason). The new tasks were unhealthy or the deployment alarm fired: check the service events and the /cloudforge/$cluster/$component logs." >&2
+        return 2 ;;
     esac
-    echo "  $service: rollout $state ($running/$desired tasks running)"
+    echo "  $component: $status ${stage/#-/}"
     sleep "$poll_interval"
   done
-  echo "::error title=$service deployment timed out::Not COMPLETED on $arn after ${rollout_timeout}s." >&2
+  echo "::error title=$component deployment timed out::$arn did not reach '$goal' within ${timeout}s." >&2
   return 1
 }
 
-declare -A previous=()
-updated=()
+# Per component: previous (task definition before this run), deployment (ARN this run must see
+# through), started (1 when this run started that deployment; empty when an earlier attempt did).
+# tracked lists components with a deployment, in the order they were started or found.
+declare -A previous=() deployment=() started=()
+tracked=()
+bake_minutes=0 # longest bake time of the two services (preflight)
 
-# deploy_component <component>: errexit does not apply inside it (it is called with ||), so every
-# step returns explicitly.
-deploy_component() {
-  local component="$1" family="cloudforge-$environment-$1" image service td count input registered new_arn rc=0
+# preflight: before any change, refuse what would make the deployment unsafe or unfinishable.
+preflight() {
+  local component service bake names alarms firing
+  for component in "${components[@]}"; do
+    service=$(describe_service "$component") || return 1
+    if [[ "$(jq -r '.deploymentConfiguration.strategy // "ROLLING"' <<<"$service")" != BLUE_GREEN ]]; then
+      echo "::error title=Not a blue/green service::$cluster/$component does not use the BLUE_GREEN strategy. Apply the environment's Terraform first." >&2
+      return 1
+    fi
+    if ! jq -e '.deploymentConfiguration.alarms | .enable == true and .rollback == true and (.alarmNames | length) > 0' \
+        >/dev/null <<<"$service"; then
+      echo "::error title=No rollback alarm::$cluster/$component has no deployment alarm with rollback enabled. Apply the environment's Terraform first." >&2
+      return 1
+    fi
+    bake=$(jq -r '.deploymentConfiguration.bakeTimeInMinutes // "0" | tonumber' <<<"$service") || return 1
+    ((bake > bake_minutes)) && bake_minutes=$bake
+    names+=$(jq -r '.deploymentConfiguration.alarms.alarmNames[]' <<<"$service")$'\n'
+  done
+
+  # Both switches (a few minutes each) and the bake time must fit before the recovery reserve.
+  if ((bake_minutes * 60 + 600 > time_budget - recovery_reserve)); then
+    echo "::error title=Bake time too long::A bake time of $bake_minutes minutes does not fit the $((time_budget / 60))-minute budget of the deploy credentials (with $((recovery_reserve / 60)) minutes kept for recovery). Lower deployment_bake_time_minutes in Terraform." >&2
+    return 1
+  fi
+
+  # An alarm already in ALARM when a deployment starts is ignored by ECS for that whole deployment.
+  mapfile -t names < <(sort -u <<<"$names" | sed '/^$/d')
+  alarms=$(aws_call "describe-alarms" cloudwatch describe-alarms --alarm-names "${names[@]}" --output json) || return 1
+  if ! jq -e --argjson n "${#names[@]}" '(.MetricAlarms | length) == $n' >/dev/null <<<"$alarms"; then
+    echo "::error title=Deployment alarm missing::Expected the alarms ${names[*]}, CloudWatch returned $(jq -c '[.MetricAlarms[].AlarmName]' <<<"$alarms")." >&2
+    return 1
+  fi
+  firing=$(jq -r '[.MetricAlarms[] | select(.StateValue == "ALARM") | .AlarmName] | join(", ")' <<<"$alarms")
+  if [[ -n "$firing" ]]; then
+    if [[ "$ignore_alarms" != true ]]; then
+      echo "::error title=Deployment alarm already firing::$firing is in ALARM. ECS ignores alarms that are already firing when a deployment starts, so this release would have no automatic rollback. Fix the cause first, or deploy the fix by hand with ignore_active_alarms (no alarm protection for that deployment)." >&2
+      return 1
+    fi
+    echo "::warning title=Alarm protection off::$firing is in ALARM and ignore_active_alarms is set: ECS will not roll this deployment back on alarms."
+  fi
+}
+
+# track <component> <deployment-arn> <started-here>
+track() {
+  deployment[$1]="$2"
+  started[$1]="$3"
+  tracked+=("$1")
+}
+
+# start_component <component>: register the new revision, start the blue/green deployment and wait
+# until production traffic is on it. errexit does not apply inside it (it is called with ||), so
+# every step returns explicitly.
+start_component() {
+  local component="$1" family="cloudforge-$environment-$1" image service td count input registered new_arn arn
   image="$registry/cloudforge-$component@${digest[$component]}"
 
   service=$(describe_service "$component") || return 1
   previous[$component]=$(jq -r '.taskDefinition' <<<"$service") || return 1
 
-  # Resume a partially completed rollout. Manual runs still pick up new Terraform revisions.
+  # Resume a partially completed run (cancelled or re-run). Manual runs still pick up new Terraform
+  # revisions.
   if [[ "$mode" == automatic ]]; then
     td=$(aws_call "describe active task definition" ecs describe-task-definition \
       --task-definition "${previous[$component]}" --output json) || return 1
     if jq -e --arg name "$component" --arg image "$image" \
         '[.taskDefinition.containerDefinitions[] | select(.name == $name) | .image] == [$image]' \
         >/dev/null <<<"$td"; then
-      wait_for_rollout "$component" "${previous[$component]}" || return 1
-      echo "| $component | \`$tag\` | \`${digest[$component]}\` | already healthy |" >>"$summary"
+      arn=$(jq -r '.currentServiceDeployment // empty' <<<"$service")
+      if [[ -n "$arn" ]]; then
+        # An earlier attempt started it. It may still be baking and roll back: follow it to the end
+        # like our own (finish_component), but its previous revision is unknown to this run.
+        track "$component" "$arn" ""
+        wait_for "$component" "$arn" traffic "$(forward_limit "$rollout_timeout")" || return $?
+        echo "🟢 $component: already switched by an earlier attempt; following $arn to the end"
+      else
+        echo "| $component | \`$tag\` | \`${digest[$component]}\` | already live |" >>"$summary"
+      fi
       return 0
     fi
   fi
@@ -192,50 +301,211 @@ deploy_component() {
   new_arn=$(jq -r '.taskDefinition.taskDefinitionArn' <<<"$registered") || return 1
   echo "Registered $new_arn ($image)"
 
-  aws_call "update-service $cluster/$component" ecs update-service --cluster "$cluster" --service "$component" \
-    --task-definition "$new_arn" --query 'service.serviceArn' --output text >/dev/null || return 1
-  updated+=("$component")
-
-  wait_for_rollout "$component" "$new_arn" || rc=$?
-  if [[ "$rc" -eq 0 ]]; then
-    echo "✅ $component is running $tag"
-    echo "| $component | \`$tag\` | \`${digest[$component]}\` | ✅ healthy |" >>"$summary"
+  arn=$(aws_call "update-service $cluster/$component" ecs update-service --cluster "$cluster" --service "$component" \
+    --task-definition "$new_arn" --query 'service.currentServiceDeployment' --output text) || return 1
+  if [[ "$arn" != arn:* ]]; then
+    echo "::error title=No deployment started::update-service returned no service deployment for $component ('$arn')." >&2
+    return 1
   fi
-  return "$rc"
+  track "$component" "$arn" 1
+  echo "Started $arn"
+
+  wait_for "$component" "$arn" traffic "$(forward_limit "$rollout_timeout")" || return $?
+  echo "🟢 $component: production traffic is on $tag (bake time running, previous version on standby)"
 }
 
-# rollback: put every service this run changed back on the revision it ran before, newest first.
-rollback() {
-  local i component rc
-  echo "::warning title=Rolling back::Restoring the previous task definition of: ${updated[*]:-nothing}"
-  for ((i = ${#updated[@]} - 1; i >= 0; i--)); do
-    component="${updated[i]}"
-    rc=0
-    aws_call "update-service $cluster/$component (rollback)" ecs update-service --cluster "$cluster" \
-      --service "$component" --task-definition "${previous[$component]}" \
-      --query 'service.serviceArn' --output text >/dev/null || rc=$?
-    if [[ "$rc" -eq 0 ]]; then
-      wait_for_rollout "$component" "${previous[$component]}" || rc=$?
+# http_get <url> <body-file> [curl options…]: prints "<status> <content type>"; "000 -" when the
+# request failed.
+http_get() {
+  local url="$1" body="$2" out
+  shift 2
+  out=$(curl -s -o "$body" -w '%{http_code} %{content_type}' --max-time 10 "$@" "$url" 2>/dev/null) || true
+  echo "${out:-000 -}"
+}
+
+# release_checks: one pass of every check, through CloudFront like a user. Prints why it failed on
+# stdout; workflow commands for the runner go to fd 3 (check_release points it at the real stdout).
+#   - the page and one of its JavaScript bundles load (with the right content types)
+#   - /version.json and /api/version name this commit: green answered, not blue (a 200 alone proves
+#     nothing, nginx answers unknown paths with the page)
+#   - /api/users/me refuses an anonymous caller (401)
+#   - with the smoke-test user: login works and /api/users/me returns that user (backend + database)
+release_checks() {
+  local body="$work/body" res status asset token
+  res=$(http_get "$app_url/" "$body")
+  [[ "$res" == "200 text/html"* ]] || { echo "page: $res"; return 1; }
+  asset=$(grep -oE '/assets/[A-Za-z0-9._-]+\.js' "$body" | head -n 1 || true)
+  [[ -n "$asset" ]] || { echo "page: no /assets/*.js bundle referenced"; return 1; }
+  res=$(http_get "$app_url$asset" "$body")
+  [[ "$res" == 200\ *javascript* ]] || { echo "bundle $asset: $res"; return 1; }
+
+  res=$(http_get "$app_url/version.json" "$body")
+  jq -e --arg tag "$tag" '.revision == $tag' "$body" >/dev/null 2>&1 \
+    || { echo "frontend version: $res, $(head -c 100 "$body" | tr -d '\n') (expected revision $tag)"; return 1; }
+  res=$(http_get "$app_url/api/version" "$body")
+  jq -e --arg tag "$tag" '.revision == $tag' "$body" >/dev/null 2>&1 \
+    || { echo "backend version: $res, $(head -c 100 "$body" | tr -d '\n') (expected revision $tag)"; return 1; }
+
+  res=$(http_get "$app_url/api/users/me" "$body")
+  [[ "${res%% *}" == 401 ]] || { echo "anonymous /api/users/me: $res (expected 401)"; return 1; }
+
+  [[ -n "$smoke_email" ]] || return 0
+  # The password and the token never appear on a command line or in the log: request bodies and
+  # headers go through stdin.
+  res=$(jq -n --arg email "$smoke_email" --arg password "$smoke_password" '{email: $email, password: $password}' \
+    | http_get "$app_url/api/auth/login" "$body" -X POST -H 'Content-Type: application/json' --data-binary @-)
+  status="${res%% *}"
+  [[ "$status" == 200 ]] || { echo "smoke-test login: HTTP $status"; return 1; }
+  token=$(jq -r '.accessToken // empty' "$body" 2>/dev/null || true)
+  [[ -n "$token" ]] || { echo "smoke-test login: no access token in the response"; return 1; }
+  echo "::add-mask::$token" >&3
+  res=$(printf 'Authorization: Bearer %s\n' "$token" | http_get "$app_url/api/users/me" "$body" -H @-)
+  jq -e --arg email "$smoke_email" '(.email | ascii_downcase) == ($email | ascii_downcase)' "$body" >/dev/null 2>&1 \
+    || { echo "authenticated /api/users/me: $res, not the smoke-test user"; return 1; }
+}
+
+# check_release: run release_checks until they pass (routing can take a moment), up to 6 times.
+check_release() {
+  local attempt why
+  exec 3>&1
+  for attempt in 1 2 3 4 5 6; do
+    if why=$(release_checks); then
+      echo "release check $attempt: passed"
+      echo "| release check | $app_url | | ✅ page + bundle, both versions = \`$tag\`, API 401 anonymous${smoke_email:+, test user signed in} |" >>"$summary"
+      [[ -n "$smoke_email" ]] || echo "| release check | | | ⚠️ no smoke-test user: login and data reads not checked |" >>"$summary"
+      return 0
     fi
-    if [[ "$rc" -eq 0 ]]; then
-      echo "↩️ $component is back on ${previous[$component]}"
-      echo "| $component | previous | \`${previous[$component]##*/}\` | ↩️ rolled back |" >>"$summary"
-    else
-      echo "::error title=Rollback of $component incomplete::Restore ${previous[$component]} by hand (ECS console or Actions → Deploy with the previous commit)."
-      echo "| $component | previous | \`${previous[$component]##*/}\` | ❌ rollback incomplete |" >>"$summary"
+    echo "release check $attempt: $why"
+    sleep "$url_retry_delay"
+  done
+  echo "::error title=Release check failed::$app_url: $why" >&2
+  return 1
+}
+
+# finish_component <component>: wait until ECS ends the deployment (bake time over, blue stopped),
+# whether this attempt or an earlier one started it.
+finish_component() {
+  local component="$1" service bake
+  [[ -n "${deployment[$component]:-}" ]] || return 0 # live before this run, no deployment to follow
+  service=$(describe_service "$component") || return 1
+  bake=$(jq -r '.deploymentConfiguration.bakeTimeInMinutes // "0" | tonumber' <<<"$service") || return 1
+  wait_for "$component" "${deployment[$component]}" "done" \
+    "$(forward_limit $((bake * 60 + rollout_timeout)))" || return $?
+  echo "✅ $component is running $tag"
+  echo "| $component | \`$tag\` | \`${digest[$component]}\` | ✅ live, bake time passed |" >>"$summary"
+}
+
+# running_revision <component>: the task definition the service runs now.
+running_revision() {
+  local service
+  service=$(describe_service "$1") || return 1
+  jq -r '.taskDefinition' <<<"$service"
+}
+
+# confirm_running: after both deployments ended, each service must run exactly the verified image.
+# Only then does the release count (and staging record it for production).
+confirm_running() {
+  local component td image
+  for component in "${components[@]}"; do
+    td=$(running_revision "$component") || return 1
+    image=$(aws_call "describe-task-definition $td" ecs describe-task-definition --task-definition "$td" --output json \
+      | jq -r --arg name "$component" '[.taskDefinition.containerDefinitions[] | select(.name == $name) | .image] | first // empty') \
+      || return 1
+    if [[ "$image" != "$registry/cloudforge-$component@${digest[$component]}" ]]; then
+      echo "::error title=Unexpected image running::$cluster/$component runs '$image' ($td), not the verified $registry/cloudforge-$component@${digest[$component]}." >&2
+      return 1
     fi
   done
-  echo "::warning title=Database not rolled back::Task definitions were restored; database migrations of $tag (if any) stay applied."
+  echo "| running images | | | ✅ both services run the verified digests |" >>"$summary"
+}
+
+# rollback: move every tracked service back to the revision it ran before, newest first, and check
+# the result. Uses the recovery reserve of the time budget.
+rollback() {
+  local i component arn state status rc now note target
+  echo "::warning title=Rolling back::Moving traffic back to the previous version of: ${tracked[*]:-nothing}"
+  for ((i = ${#tracked[@]} - 1; i >= 0; i--)); do
+    component="${tracked[i]}"
+    arn="${deployment[$component]}"
+    rc=0
+    note=""
+    state=$(deployment_state "$arn") || rc=1
+    status="${state%%$'\t'*}"
+    if [[ "$rc" -eq 0 ]]; then
+      case "$status" in
+        ROLLBACK_SUCCESSFUL) ;; # ECS already did it
+        ROLLBACK_REQUESTED | ROLLBACK_IN_PROGRESS)
+          wait_for "$component" "$arn" reverted "$(recovery_limit "$rollout_timeout")" || rc=1 ;;
+        PENDING | IN_PROGRESS)
+          # Still baking: the previous revision is running, so traffic returns to it at once.
+          aws_call "stop-service-deployment $component (rollback)" ecs stop-service-deployment \
+            --service-deployment-arn "$arn" --stop-type ROLLBACK --output text >/dev/null || rc=1
+          [[ "$rc" -ne 0 ]] || wait_for "$component" "$arn" reverted "$(recovery_limit "$rollout_timeout")" || rc=1 ;;
+        *)
+          # Finished (bake time over, previous tasks gone) or stopped: deploy the previous revision
+          # again, as a new blue/green deployment, and follow it to the end.
+          if [[ -z "${started[$component]}" ]]; then
+            note="finished in an earlier attempt; this run does not know its previous revision"
+            rc=1
+          else
+            arn=$(aws_call "update-service $cluster/$component (rollback)" ecs update-service --cluster "$cluster" \
+              --service "$component" --task-definition "${previous[$component]}" \
+              --query 'service.currentServiceDeployment' --output text) || rc=1
+            [[ "$rc" -ne 0 || "$arn" == arn:* ]] || rc=1
+            [[ "$rc" -ne 0 ]] || wait_for "$component" "$arn" traffic "$(recovery_limit "$rollout_timeout")" || rc=1
+            [[ "$rc" -ne 0 ]] || wait_for "$component" "$arn" "done" "$(recovery_limit $((bake_minutes * 60 + rollout_timeout)))" \
+              || { rc=1; note="the previous revision serves traffic, but its deployment $arn had not finished"; }
+          fi ;;
+      esac
+    fi
+    # Check what actually runs now.
+    if [[ "$rc" -eq 0 ]]; then
+      now=$(running_revision "$component") || rc=1
+      if [[ "$rc" -eq 0 && -n "${started[$component]}" && "$now" != "${previous[$component]}" ]]; then
+        note="it runs $now, expected ${previous[$component]}"
+        rc=1
+      fi
+    fi
+    if [[ "$rc" -eq 0 ]]; then
+      echo "↩️ $component is back on $now"
+      echo "| $component | previous | \`${now##*/}\` | ↩️ rolled back |" >>"$summary"
+    else
+      if [[ -n "${started[$component]}" ]]; then target="${previous[$component]}"; else target="the revision it ran before $tag"; fi
+      echo "::error title=Rollback of $component incomplete::${note:-see the errors above}. Restore $target by hand (ECS console → service → Deployments, or Actions → Deploy with the previous commit)."
+      echo "| $component | previous | \`${target##*/}\` | ❌ rollback incomplete${note:+: $note} |" >>"$summary"
+    fi
+  done
+  echo "::warning title=Database not rolled back::Traffic is back on the previous version; database migrations of $tag (if any) stay applied."
+}
+
+fail() {
+  echo "| ${1:-deployment} | \`$tag\` | | ❌ failed |" >>"$summary"
+  rollback
+  exit 1
 }
 
 {
-  echo "### Deployment to \`$environment\` ($mode)"
+  echo "### Deployment to \`$environment\` ($mode, blue/green)"
   echo
   echo "| Service | Image tag | Digest | Result |"
   echo "|---|---|---|---|"
 } >>"$summary"
 
 # Automatic deployments only move forward along main's history.
+running_commit() {
+  local service td image tags
+  service=$(describe_service backend) || return 1
+  td=$(aws_call "describe-task-definition" ecs describe-task-definition \
+    --task-definition "$(jq -r '.taskDefinition' <<<"$service")" --output json) || return 1
+  image=$(jq -r '.taskDefinition.containerDefinitions[] | select(.name == "backend") | .image' <<<"$td")
+  if [[ "$image" == *@sha256:* ]]; then
+    tags=$(aws_call "describe-images" ecr describe-images --repository-name cloudforge-backend \
+      --image-ids imageDigest="${image##*@}" --query 'imageDetails[0].imageTags' --output json) || return 1
+    jq -r 'map(select(test("^[0-9a-f]{40}$"))) | first // empty' <<<"$tags"
+  elif [[ "${image##*:}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "${image##*:}"
+  fi
+}
 if [[ "$mode" == automatic ]]; then
   current=$(running_commit) || exit 1
   if [[ -n "$current" && "$current" != "$tag" ]] && git cat-file -e "$current^{commit}" 2>/dev/null \
@@ -247,12 +517,12 @@ if [[ "$mode" == automatic ]]; then
   fi
 fi
 
+preflight || { echo "| preflight | \`$tag\` | | ❌ refused, nothing changed |" >>"$summary"; exit 1; }
 for component in "${components[@]}"; do
-  rc=0
-  deploy_component "$component" || rc=$?
-  if [[ "$rc" -ne 0 ]]; then
-    echo "| $component | \`$tag\` | \`${digest[$component]}\` | ❌ failed |" >>"$summary"
-    rollback
-    exit 1
-  fi
+  start_component "$component" || fail "$component"
 done
+check_release || fail "release check"
+for component in "${components[@]}"; do
+  finish_component "$component" || fail "$component"
+done
+confirm_running || fail "running images"

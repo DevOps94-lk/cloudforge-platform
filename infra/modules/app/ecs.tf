@@ -6,8 +6,16 @@
 # change made here (environment variables, CPU, memory) becomes a new revision that the next
 # deployment picks up.
 #
-# Every deployment is a rolling update with the circuit breaker on: if the new tasks don't become
-# healthy, ECS rolls back to the previous revision by itself.
+# Every deployment is blue/green (ECS-native, no CodeDeploy):
+#   1. ECS starts the new revision ("green") next to the running one ("blue") in the service's idle
+#      target group; users still reach blue
+#   2. once green is healthy, the production listener rule moves 100% of the traffic in one step
+#   3. bake time: blue keeps running. The deployment alarm (alarms.tf) or the deploy pipeline's
+#      public check (ecs-deploy.sh) moves traffic straight back to blue if something is wrong
+#   4. after the bake time, blue is stopped
+# The circuit breaker still rolls back a revision whose tasks never become healthy.
+# Database migrations run when green starts, while blue still serves: they must stay backward
+# compatible with the previous release (expand first, contract in a later release).
 
 data "aws_caller_identity" "current" {}
 data "aws_region" "current" {}
@@ -163,6 +171,23 @@ resource "aws_ecs_service" "backend" {
     target_group_arn = aws_lb_target_group.backend.arn
     container_name   = "backend"
     container_port   = local.container_port
+
+    advanced_configuration {
+      alternate_target_group_arn = aws_lb_target_group.backend_green.arn
+      production_listener_rule   = aws_lb_listener_rule.api.arn
+      role_arn                   = aws_iam_role.load_balancer_traffic.arn
+    }
+  }
+
+  deployment_configuration {
+    strategy             = "BLUE_GREEN"
+    bake_time_in_minutes = tostring(var.deployment_bake_time_minutes)
+  }
+
+  alarms {
+    alarm_names = [aws_cloudwatch_metric_alarm.deployment_5xx["backend"].alarm_name]
+    enable      = true
+    rollback    = true
   }
 
   deployment_minimum_healthy_percent = 100
@@ -180,7 +205,11 @@ resource "aws_ecs_service" "backend" {
     ignore_changes = [task_definition]
   }
 
-  depends_on = [aws_lb_listener_rule.api, aws_ecs_cluster_capacity_providers.this]
+  depends_on = [
+    aws_lb_listener_rule.api,
+    aws_ecs_cluster_capacity_providers.this,
+    aws_iam_role_policy_attachment.load_balancer_traffic,
+  ]
 }
 
 # ---- frontend --------------------------------------------------------------------------------
@@ -277,6 +306,23 @@ resource "aws_ecs_service" "frontend" {
     target_group_arn = aws_lb_target_group.frontend.arn
     container_name   = "frontend"
     container_port   = local.container_port
+
+    advanced_configuration {
+      alternate_target_group_arn = aws_lb_target_group.frontend_green.arn
+      production_listener_rule   = aws_lb_listener_rule.frontend.arn
+      role_arn                   = aws_iam_role.load_balancer_traffic.arn
+    }
+  }
+
+  deployment_configuration {
+    strategy             = "BLUE_GREEN"
+    bake_time_in_minutes = tostring(var.deployment_bake_time_minutes)
+  }
+
+  alarms {
+    alarm_names = [aws_cloudwatch_metric_alarm.deployment_5xx["frontend"].alarm_name]
+    enable      = true
+    rollback    = true
   }
 
   deployment_minimum_healthy_percent = 100
@@ -294,5 +340,9 @@ resource "aws_ecs_service" "frontend" {
     ignore_changes = [task_definition]
   }
 
-  depends_on = [aws_lb_listener.http, aws_ecs_cluster_capacity_providers.this]
+  depends_on = [
+    aws_lb_listener_rule.frontend,
+    aws_ecs_cluster_capacity_providers.this,
+    aws_iam_role_policy_attachment.load_balancer_traffic,
+  ]
 }

@@ -164,3 +164,22 @@ variable "secret_recovery_window_days" {
   type        = number
   default     = 30
 }
+
+# ---- deployments -------------------------------------------------------------------------------
+
+variable "deployment_bake_time_minutes" {
+  description = "Blue/green: minutes the previous version keeps running after traffic moved to the new one, for instant rollback (by ECS on an alarm, or by the deploy pipeline)."
+  type        = number
+  default     = 10
+
+  validation {
+    condition     = var.deployment_bake_time_minutes >= 5 && var.deployment_bake_time_minutes <= 15
+    error_message = "Use 5 to 15 minutes: the public check needs a few minutes of bake time, and the whole deployment (both switches, the bake, and a rollback if needed) must finish within the deploy role's 60-minute session."
+  }
+}
+
+variable "rollback_alarm_5xx_per_minute" {
+  description = "A service rolls back automatically when its targets return more 5xx responses than this in each of 2 consecutive minutes."
+  type        = number
+  default     = 5
+}

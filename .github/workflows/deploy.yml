@@ -34,6 +34,10 @@ on:
         description: Full commit SHA to deploy (published by CI on main)
         type: string
         required: true
+      ignore_active_alarms:
+        description: Deploy even though a deployment alarm is already firing (only to ship a fix; ECS then cannot roll back on alarms)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -41,6 +45,8 @@ jobs:
   deploy:
     name: Deploy to ${{ inputs.environment }}
     runs-on: ubuntu-24.04
+    # Blue/green: both traffic switches, the bake time and a possible rollback. ecs-deploy.sh keeps
+    # every wait inside the deploy role's 60-minute session (DEPLOY_TIME_BUDGET), so this is a backstop.
     timeout-minutes: 60
     # One deployment per environment at a time, never interrupted. `queue: max` keeps every waiting
     # deployment (up to 100, first in, first out) instead of GitHub's default of replacing the one
@@ -98,31 +104,18 @@ jobs:
           BACKEND_IMAGE_DIGEST: ${{ steps.verify.outputs.backend-digest }}
           FRONTEND_IMAGE_DIGEST: ${{ steps.verify.outputs.frontend-digest }}
           DEPLOY_MODE: ${{ github.event_name == 'workflow_dispatch' && 'manual' || 'automatic' }}
-        run: .github/scripts/ecs-deploy.sh "$ENVIRONMENT" "$IMAGE_TAG"
-
-      # End to end through CloudFront: the SPA is served, and /api reaches a backend that enforces
-      # authentication (401 without a token). ECS already reported both services healthy, so a
-      # failure here is not rolled back automatically: see docs/ci-cd/CD-ARCHITECTURE.md#recovery.
-      - name: Verify the public URL
-        if: steps.rollout.outputs.superseded != 'true' && (inputs.environment == 'staging' || vars.APP_URL != '')
-        env:
+          # Checked end to end through CloudFront while the new version bakes (blue still running),
+          # so a failure moves traffic straight back. Required in every environment.
           APP_URL: ${{ vars.APP_URL }}
-        run: |
-          set -euo pipefail
-          : "${APP_URL:?Configure APP_URL before staging can qualify a release}"
-          for attempt in 1 2 3 4 5 6; do
-            page=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$APP_URL/" || true)
-            api=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$APP_URL/api/users/me" || true)
-            echo "attempt $attempt: / → $page, /api/users/me → $api"
-            if [[ "$page" == 200 && "$api" == 401 ]]; then
-              echo "| public URL | $APP_URL | | ✅ page 200, API 401 without token |" >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            sleep 10
-          done
-          echo "::error title=Public URL check failed::$APP_URL did not answer as expected (page 200, API 401). ECS reports the services healthy; see docs/ci-cd/CD-ARCHITECTURE.md#recovery."
-          exit 1
-
+          # Dedicated low-privilege user of this environment for the signed-in release check (required
+          # for production). The password is an environment secret; the script never logs it.
+          SMOKE_TEST_EMAIL: ${{ vars.SMOKE_TEST_EMAIL }}
+          SMOKE_TEST_PASSWORD: ${{ secrets.SMOKE_TEST_PASSWORD }}
+          # Only a manual run can set it; CI's automatic deployments always respect firing alarms.
+          DEPLOY_IGNORE_ACTIVE_ALARMS: ${{ inputs.ignore_active_alarms == true && 'true' || 'false' }}
+        # Blue/green: traffic moves to the new version, the release check runs, then the bake time
+        # (Terraform: deployment_bake_time_minutes) must pass before the deployment counts as done.
+        run: .github/scripts/ecs-deploy.sh "$ENVIRONMENT" "$IMAGE_TAG"
 
       - name: Record the image pair that passed staging
         if: inputs.environment == 'staging' && steps.rollout.outputs.superseded != 'true'
