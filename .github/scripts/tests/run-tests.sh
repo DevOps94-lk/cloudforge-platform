@@ -196,6 +196,12 @@ cat >"$mockbin/gh" <<'MOCK'
 set -euo pipefail
 S="$MOCK_STATE"
 echo "gh $*" >>"$S/calls"
+# Mock gh api <path>: answers with $MOCK_STATE/api/<path, every non-alphanumeric character as _>, or [].
+if [[ "$1" == api ]]; then
+  f="$S/api/$(tr -c 'a-zA-Z0-9\n' '_' <<<"$2")"
+  if [[ -f "$f" ]]; then cat "$f"; else echo '[]'; fi
+  exit 0
+fi
 [[ "$1 $2" == "attestation verify" ]] || { echo "mock gh: unexpected call: $*" >&2; exit 99; }
 ref="${3#oci://}"; repo="${ref#*/}"; source_digest=""
 args=("$@")
@@ -408,11 +414,20 @@ receipt() {
     bash "$scripts/staging-receipt.sh" "$3"
 }
 receipt "promotion: unstaged release is refused" nonzero check; done_test
-receipt "promotion: staging records a successful release" 0 record; done_test
+receipt "promotion: staging records a successful release" 0 record
+expect_file "$MOCK_STATE/receipt-$SHA" "$D_BACKEND $D_FRONTEND signed-in"
+done_test
 receipt "promotion: staging can retry the same release" 0 record; done_test
 receipt "promotion: production accepts the staged pair" 0 check; done_test
 receipt "promotion: production rejects a different pair" nonzero check "$D_BACKEND"; done_test
 receipt "promotion: staging cannot overwrite an existing receipt" nonzero record "$D_BACKEND"; done_test
+
+# A receipt from before the signed-in check (no marker) no longer qualifies a release.
+new_state
+echo "$D_BACKEND $D_FRONTEND" >"$MOCK_STATE/receipt-$SHA"
+receipt "promotion: a receipt without the signed-in check is refused" nonzero check
+expect_output "predates the signed-in release check"
+done_test
 
 # ---- verify-image-provenance.sh ---------------------------------------------------------------------
 verify() { run "$1" "$2" "$scripts/verify-image-provenance.sh" "$SHA"; }
@@ -583,6 +598,14 @@ expect_output "::add-mask::tok-123"
 [[ -z "$current" ]] || ! grep -qF 'tok-123' "$MOCK_STATE/curl-args" || fail_test "token on a curl command line"
 [[ -z "$current" ]] || ! grep -qF 'S3cret-pw!' <<<"$output" || fail_test "password in the log"
 [[ -z "$current" ]] || ! grep -v '::add-mask::' <<<"$output" | grep -qF 'tok-123' || fail_test "token in the log"
+expect_file "$GITHUB_OUTPUT" "signed_in=true"
+done_test
+
+new_state; ecs_world
+deploy "release check: without a smoke-test user the release does not qualify for production" 0
+expect_output "release check 1: passed"
+expect_file "$GITHUB_STEP_SUMMARY" "cannot be promoted"
+[[ -z "$current" ]] || ! grep -q "signed_in" "$GITHUB_OUTPUT" || fail_test "signed_in must not be set"
 done_test
 
 new_state; ecs_world
@@ -776,6 +799,64 @@ current="smoke: PostgreSQL that never becomes ready fails clearly"
 output=$(PATH="$smoke_mock:$PATH" POSTGRES_TIMEOUT=2 "$scripts/smoke-test-backend-image.sh" cloudforge-backend:test 2>&1) && fail_test "expected a failure"
 expect_output "PostgreSQL did not become ready within 2s"
 expect_output "---- postgres logs ----"
+done_test
+
+# ---- release-summary.sh ---------------------------------------------------------------------------
+# A throwaway repository: main has c1 -> c2 -> c3, and c-side is on another branch only.
+history="$work/history"
+git init -q "$history"
+hgit() { git -C "$history" -c user.name=CI -c user.email=ci@example.org -c commit.gpgsign=false "$@"; }
+hgit commit -q --allow-empty -m "change 1 | <b>"; c1=$(hgit rev-parse HEAD)
+hgit commit -q --allow-empty -m "change 2 | <b>"; c2=$(hgit rev-parse HEAD)
+hgit commit -q --allow-empty -m "change 3 | <b>"; c3=$(hgit rev-parse HEAD)
+hgit update-ref refs/remotes/origin/main "$c3"
+hgit checkout -q -b side "$c1"; hgit commit -q --allow-empty -m "side"; c_side=$(hgit rev-parse HEAD)
+api() { mkdir -p "$MOCK_STATE/api"; cat >"$MOCK_STATE/api/$(tr -c 'a-zA-Z0-9\n' '_' <<<"$1")"; }
+# deployed <environment> <sha> <id> <state>: one deployment with its newest status.
+deployed() {
+  local all="$MOCK_STATE/api/all-$1"
+  mkdir -p "$MOCK_STATE/api"
+  jq -n --arg sha "$2" --argjson id "$3" '{id: $id, sha: $sha}' >>"$all"
+  jq -s . "$all" | api "repos/DevOps94-lk/cloudforge-platform/deployments?environment=$1&per_page=30"
+  jq -s --arg sha "$2" 'map(select(.sha == $sha))' "$all" \
+    | api "repos/DevOps94-lk/cloudforge-platform/deployments?environment=$1&sha=$2&per_page=30"
+  jq -n --arg s "$4" --arg u "https://github.com/run/$3" '[{state: $s, log_url: $u}]' \
+    | api "repos/DevOps94-lk/cloudforge-platform/deployments/$3/statuses?per_page=1"
+}
+summary_of() { run "$1" "$2" bash -c "cd '$history' && bash '$scripts/release-summary.sh' '$3'"; }
+
+new_state; deployed staging "$c3" 31 success
+summary_of "release summary: first production release of a staged commit" 0 "$c3"
+expect_file "$GITHUB_STEP_SUMMARY" "first production release"
+expect_file "$GITHUB_STEP_SUMMARY" "https://github.com/run/31"
+[[ -z "$current" ]] || ! grep -q '<b>' "$GITHUB_STEP_SUMMARY" || fail_test "commit text must not inject markup"
+done_test
+
+new_state; deployed staging "$c3" 31 success; deployed production "$c2" 21 success
+summary_of "release summary: moving production forward lists the new commits" 0 "$c3"
+expect_file "$GITHUB_STEP_SUMMARY" "moves forward 1 commit(s)"
+expect_file "$GITHUB_STEP_SUMMARY" "change 3"
+done_test
+
+new_state; deployed staging "$c2" 22 success; deployed production "$c3" 33 success
+summary_of "release summary: an older commit is flagged as a rollback" 0 "$c2"
+expect_output "::warning title=Rollback::"
+expect_file "$GITHUB_STEP_SUMMARY" "rollback"
+done_test
+
+new_state; deployed staging "$c3" 31 failure; deployed staging "$c3" 32 failure
+summary_of "release summary: a commit staging never deployed successfully is refused" nonzero "$c3"
+expect_output "Staging never deployed"
+done_test
+
+new_state; deployed staging "$c_side" 41 success
+summary_of "release summary: a commit that is not on main is refused" nonzero "$c_side"
+expect_output "is not on main"
+done_test
+
+new_state
+summary_of "release summary: a short or invalid SHA is refused" nonzero "abc123"
+expect_output "full 40-character commit SHA"
 done_test
 
 echo

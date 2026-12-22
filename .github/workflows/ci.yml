@@ -79,6 +79,31 @@ jobs:
   # ---------------------------------------------------------------------------------------------
   # Component jobs run independently after change detection.
   # ---------------------------------------------------------------------------------------------
+  # Blue/green runs the previous backend on the same database while the new one bakes and after a
+  # rollback, so a new Flyway migration must not break it (check_migrations.py explains the rules).
+  migrations:
+    name: Backend / Migration safety
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check new migrations
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: python3 .github/scripts/check_migrations.py
+
   backend:
     name: Backend / Build and test
     needs: changes
@@ -257,7 +282,7 @@ jobs:
   ci-required:
     name: ci-required
     if: ${{ always() }}
-    needs: [changes, backend, frontend, images, terraform, security, workflows]
+    needs: [changes, migrations, backend, frontend, images, terraform, security, workflows]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -274,7 +299,7 @@ jobs:
           # is not "success" (failure, cancelled, or an unexpected skip) fails this check.
           allowed_skip() {
             case "$1" in
-              backend)  [[ "$BACKEND_EXPECTED" != "true" ]] ;;
+              backend | migrations) [[ "$BACKEND_EXPECTED" != "true" ]] ;;
               frontend) [[ "$FRONTEND_EXPECTED" != "true" ]] ;;
               images)   [[ "$IMAGES_EXPECTED" == "[]" ]] ;;
               terraform) [[ "$TERRAFORM_EXPECTED" != "true" ]] ;;
@@ -297,6 +322,26 @@ jobs:
             exit 1
           fi
           echo "All required jobs passed."
+
+      # A push to main that passes CI but publishes nothing is easy to miss ("Success", no deploy).
+      # Say why, with the values this run actually saw (both are plain configuration, not secrets).
+      - name: Explain staging delivery
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          CD_STAGING_ENABLED: ${{ vars.CD_STAGING_ENABLED }}
+          IMAGES: ${{ needs.changes.outputs.images }}
+        run: |
+          if [[ "$CD_STAGING_ENABLED" != "true" ]]; then
+            reason="the repository variable CD_STAGING_ENABLED is '${CD_STAGING_ENABLED}' in this run (deploys need 'true')"
+          elif [[ "$IMAGES" == "[]" ]]; then
+            reason="no backend or frontend change, so no image was built"
+          else
+            echo "Images $IMAGES will be published and deployed to staging."
+            echo "🚀 Images \`$IMAGES\` are published and deployed to staging." >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::notice title=Nothing deployed::Staging is not updated by this push: $reason."
+          echo "⏭️ Staging is not updated by this push: $reason." >>"$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------------------------
   # Continuous delivery to staging, for every push to main that passed every check and built images.
@@ -329,6 +374,7 @@ jobs:
       contents: read
       id-token: write
       attestations: read
+      deployments: read # deploy.yml's production-only release summary (skipped for staging)
     uses: ./.github/workflows/deploy.yml # zizmor: ignore[self-repository]
     with:
       environment: staging

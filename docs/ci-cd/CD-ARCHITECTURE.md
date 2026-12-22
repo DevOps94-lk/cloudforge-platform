@@ -150,9 +150,27 @@ while blue is still serving, and blue keeps serving if green is rolled back. So 
 backward compatible (expand/contract): add first, stop using in a later release, remove in a release after
 that. Never drop or rename a column in the release that stops using it.
 
-After both services finished (bake time over) and the public smoke check passed, the staging role writes a create-only SSM parameter at /cloudforge/staging/releases/<sha> containing both verified digests. Superseded runs skip this step. Production checks that exact pair before updating ECS, including on rollback. Previously published releases must successfully run through staging once to qualify. Apply the global and both environment Terraform roots before enabling the updated pipeline. Parameter Store consumes one standard parameter per staged commit.
+CI enforces this (`Backend / Migration safety`, [`check_migrations.py`](../../.github/scripts/check_migrations.py)):
+a new migration that drops, renames or retypes a table or column, sets `NOT NULL`, adds a `NOT NULL` column
+without a `DEFAULT`, or truncates fails the pull request, and so does editing or deleting an existing
+migration. A deliberate contract step (in a release after the one that stopped using the column) declares
+itself with a comment line, which reviewers see in the diff and which turns the error into a warning:
+`-- migration-safety: contract <why the previous version no longer needs it>`.
+
+After both services finished (bake time over) and the release check passed **with the signed-in smoke-test user**, the staging role writes a create-only SSM parameter at /cloudforge/staging/releases/<sha> containing both verified digests and the marker `signed-in`. Superseded runs skip this step, and so does a run without the smoke-test user (its summary says the release cannot be promoted). Receipts written before this rule lack the marker and no longer qualify. Production checks that exact pair before updating ECS, including on rollback. Previously published releases must successfully run through staging once to qualify. Apply the global and both environment Terraform roots before enabling the updated pipeline. Parameter Store consumes one standard parameter per staged commit.
 
 The job summary lists every service with its deployed SHA and digest.
+
+**Production requests start with a release summary** (job `Release summary`, [`release-summary.sh`](../../.github/scripts/release-summary.sh)),
+which runs without AWS access before the approval, so the reviewer sees it while the deploy job waits:
+the commit, that it is on `main`, the successful staging deployment of it (with a link), and how it
+relates to what production runs now: the first release, a re-run, moving forward (with the commits), or a
+**rollback** to an older commit (also a warning annotation). A commit that is not on `main` or that staging
+never deployed successfully stops the run before anyone is asked to approve.
+
+**CI says when nothing is deployed.** A push to `main` that publishes nothing (CD switched off, or only
+docs or Terraform changed) still shows "Success". `ci-required` then adds a notice with the reason and the
+values the run saw, so a missing deployment is never silent.
 
 ### Automatic and manual mode
 
@@ -199,8 +217,9 @@ ECR automatically expires only untagged images. Tagged releases remain available
      - `AWS_DEPLOY_ROLE_ARN`: Terraform output `deploy_role_arn` of `infra/envs/staging`
      - `APP_URL`: Terraform output `url`, without a trailing slash
      - `SMOKE_TEST_EMAIL`: the smoke-test user (below)
-   - Secret: `SMOKE_TEST_PASSWORD`: that user's password. Optional for staging (the run warns and skips the
-     signed-in check), **required for production**.
+   - Secret (an environment **secret**, not a variable): `SMOKE_TEST_PASSWORD`: that user's password.
+     Optional for staging, but a staging run without it skips the signed-in check and so records no receipt:
+     that release cannot be promoted. **Required for production.**
    - Deployment branches: **Selected branches → `main`**. This also protects publishing, which uses this
      environment.
 2. **Environment `production`:** the same variables from `infra/envs/production`, plus:
