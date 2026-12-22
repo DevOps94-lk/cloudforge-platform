@@ -186,7 +186,8 @@ wait_for() {
 # Per component: previous (task definition before this run), deployment (ARN this run must see
 # through), started (1 when this run started that deployment; empty when an earlier attempt did).
 # tracked lists components with a deployment, in the order they were started or found.
-declare -A previous=() deployment=() started=()
+# before: the service's deployment ARN before this run changed it, so the new one can be told apart.
+declare -A previous=() deployment=() started=() before=()
 tracked=()
 bake_minutes=0 # longest bake time of the two services (preflight)
 
@@ -232,6 +233,27 @@ preflight() {
   fi
 }
 
+# find_deployment <component> <not-this-arn>: prints the service's current deployment ARN once it
+# differs from <not-this-arn>. update-service returns before ECS records the new deployment (its
+# service.currentServiceDeployment is still null), so the ARN is read from describe-services. The
+# deploy workflow runs one deployment per environment at a time, so a new ARN is ours.
+find_deployment() {
+  local component="$1" old="$2" service arn attempt attempts
+  attempts=$((poll_interval > 0 ? 120 / poll_interval : 8))
+  ((attempts >= 8)) || attempts=8
+  for ((attempt = 1; attempt <= attempts; attempt++)); do
+    service=$(describe_service "$component") || return 1
+    arn=$(jq -r '.currentServiceDeployment // empty' <<<"$service")
+    if [[ "$arn" == arn:* && "$arn" != "$old" ]]; then
+      echo "$arn"
+      return 0
+    fi
+    sleep "$poll_interval"
+  done
+  echo "::error title=No deployment started::ECS recorded no new service deployment for $component after update-service (current: '${arn:-none}')." >&2
+  return 1
+}
+
 # track <component> <deployment-arn> <started-here>
 track() {
   deployment[$1]="$2"
@@ -248,6 +270,7 @@ start_component() {
 
   service=$(describe_service "$component") || return 1
   previous[$component]=$(jq -r '.taskDefinition' <<<"$service") || return 1
+  before[$component]=$(jq -r '.currentServiceDeployment // empty' <<<"$service") || return 1
 
   # Resume a partially completed run (cancelled or re-run). Manual runs still pick up new Terraform
   # revisions.
@@ -301,13 +324,12 @@ start_component() {
   new_arn=$(jq -r '.taskDefinition.taskDefinitionArn' <<<"$registered") || return 1
   echo "Registered $new_arn ($image)"
 
-  arn=$(aws_call "update-service $cluster/$component" ecs update-service --cluster "$cluster" --service "$component" \
-    --task-definition "$new_arn" --query 'service.currentServiceDeployment' --output text) || return 1
-  if [[ "$arn" != arn:* ]]; then
-    echo "::error title=No deployment started::update-service returned no service deployment for $component ('$arn')." >&2
-    return 1
-  fi
-  track "$component" "$arn" 1
+  aws_call "update-service $cluster/$component" ecs update-service --cluster "$cluster" --service "$component" \
+    --task-definition "$new_arn" --output text --query 'service.serviceName' >/dev/null || return 1
+  # Tracked before its ARN is known: from here on the service has changed, and a failure must undo it.
+  track "$component" "" 1
+  arn=$(find_deployment "$component" "${before[$component]}") || return 1
+  deployment[$component]="$arn"
   echo "Started $arn"
 
   wait_for "$component" "$arn" traffic "$(forward_limit "$rollout_timeout")" || return $?
@@ -429,8 +451,14 @@ rollback() {
     arn="${deployment[$component]}"
     rc=0
     note=""
-    state=$(deployment_state "$arn") || rc=1
-    status="${state%%$'\t'*}"
+    # update-service succeeded but the new deployment's ARN was not seen yet: look once more.
+    [[ -n "$arn" ]] || arn=$(find_deployment "$component" "${before[$component]}") || arn=""
+    if [[ -n "$arn" ]]; then
+      state=$(deployment_state "$arn") || rc=1
+      status="${state%%$'\t'*}"
+    else
+      status=UNKNOWN # no deployment to stop: deploy the previous revision again (below)
+    fi
     if [[ "$rc" -eq 0 ]]; then
       case "$status" in
         ROLLBACK_SUCCESSFUL) ;; # ECS already did it
@@ -448,10 +476,10 @@ rollback() {
             note="finished in an earlier attempt; this run does not know its previous revision"
             rc=1
           else
-            arn=$(aws_call "update-service $cluster/$component (rollback)" ecs update-service --cluster "$cluster" \
+            aws_call "update-service $cluster/$component (rollback)" ecs update-service --cluster "$cluster" \
               --service "$component" --task-definition "${previous[$component]}" \
-              --query 'service.currentServiceDeployment' --output text) || rc=1
-            [[ "$rc" -ne 0 || "$arn" == arn:* ]] || rc=1
+              --output text --query 'service.serviceName' >/dev/null || rc=1
+            [[ "$rc" -ne 0 ]] || arn=$(find_deployment "$component" "${arn:-${before[$component]}}") || rc=1
             [[ "$rc" -ne 0 ]] || wait_for "$component" "$arn" traffic "$(recovery_limit "$rollout_timeout")" || rc=1
             [[ "$rc" -ne 0 ]] || wait_for "$component" "$arn" "done" "$(recovery_limit $((bake_minutes * 60 + rollout_timeout)))" \
               || { rc=1; note="the previous revision serves traffic, but its deployment $arn had not finished"; }
