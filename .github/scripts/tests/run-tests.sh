@@ -67,7 +67,13 @@ case "$1 $2" in
       echo '{"services":[],"failures":[{"arn":"x","reason":"MISSING"}]}'; exit 0
     fi
     # ecs/<svc>/strategy (default BLUE_GREEN), bake (minutes, default 0), alarms-off (no rollback alarm)
-    jq -n --arg td "$(cat "$d/current")" --arg dep "$(cat "$d/deployment" 2>/dev/null)" \
+    # Like ECS, the deployment update-service started shows up a moment later: the first describe
+    # after update-service (ecs/<svc>/lag, or ecs/<svc>/never-recorded for every describe) still
+    # shows the earlier one.
+    dep=$(cat "$d/deployment" 2>/dev/null || true)
+    if [[ -f "$d/never-recorded" ]]; then dep=$(cat "$d/deployment-before" 2>/dev/null || true)
+    elif [[ -f "$d/lag" ]]; then dep=$(cat "$d/deployment-before" 2>/dev/null || true); rm -f "$d/lag"; fi
+    jq -n --arg td "$(cat "$d/current")" --arg dep "$dep" \
       --arg strategy "$(cat "$d/strategy" 2>/dev/null || echo BLUE_GREEN)" \
       --arg bake "$(cat "$d/bake" 2>/dev/null || echo 0)" --arg svc "$svc" \
       --argjson alarm "$([[ -f "$d/alarms-off" ]] && echo false || echo true)" \
@@ -138,8 +144,13 @@ case "$1 $2" in
     if [[ -f "$S/ecs/$svc/deployment" ]]; then echo complete >"$f/behaviour"
     else cat "$S/ecs/$svc/behaviour" 2>/dev/null >"$f/behaviour" || echo complete >"$f/behaviour"; fi
     arn="arn:aws:ecs:ap-south-1:123456789012:service-deployment/cloudforge-staging/$svc/$n"
-    echo "$arn" >"$S/ecs/$svc/deployment"
-    echo "$arn" ;;
+    cp "$S/ecs/$svc/deployment" "$S/ecs/$svc/deployment-before" 2>/dev/null || rm -f "$S/ecs/$svc/deployment-before"
+    echo "$arn" >"$S/ecs/$svc/deployment"; touch "$S/ecs/$svc/lag"
+    # The real response has service.currentServiceDeployment null; print only what --query asks for.
+    case "$(arg --query "$@")" in
+      service.serviceName) echo "$svc" ;;
+      *) echo "None" ;;
+    esac ;;
   *) echo "mock aws: unexpected call: $*" >&2; exit 99 ;;
 esac
 MOCK
@@ -687,6 +698,16 @@ deploy "preflight: a missing service is refused before the backend changes" nonz
 expect_output "ECS service not found"
 expect_no_call "register-task-definition"
 expect_no_call "update-service"
+done_test
+
+# update-service succeeded but ECS never recorded a deployment for it: the service has changed, so
+# the run must still try to put the previous revision back (not report "nothing" to roll back).
+new_state; ecs_world; touch "$MOCK_STATE/ecs/backend/never-recorded"
+deploy "start: a deployment ECS never records fails the run and redeploys the previous revision" nonzero
+expect_output "No deployment started"
+expect_file "$MOCK_STATE/updates" "backend $TD1-backend:1"
+expect_output "Rollback of backend incomplete"
+expect_no_call "update-service --cluster cloudforge-staging --service frontend"
 done_test
 
 new_state; ecs_world
