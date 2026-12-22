@@ -376,6 +376,11 @@ jobs:
       attestations: read
       deployments: read # deploy.yml's production-only release summary (skipped for staging)
     uses: ./.github/workflows/deploy.yml # zizmor: ignore[self-repository]
+    # A called workflow gets only the secrets its caller passes; anything else is an empty string,
+    # with no error. That includes the staging ENVIRONMENT secret SMOKE_TEST_PASSWORD, which this
+    # job can't read itself (it has no environment). deploy.yml is this repository's own workflow,
+    # runs only for pushes to main, and reads only that secret.
+    secrets: inherit # zizmor: ignore[secrets-inherit]
     with:
       environment: staging
       image_tag: ${{ github.sha }}
