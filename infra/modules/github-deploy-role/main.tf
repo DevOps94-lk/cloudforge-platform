@@ -117,6 +117,31 @@ data "aws_iam_policy_document" "deploy" {
     resources = var.ecs_service_arns
   }
 
+  # Blue/green: follow a deployment of these services, and move its traffic back to the previous
+  # version when the pipeline's checks fail during bake time (ecs-deploy.sh).
+  # arn:…:service/<cluster>/<service> → arn:…:service-deployment/<cluster>/<service>/<id>
+  statement {
+    sid = "OwnServiceDeployments"
+    actions = [
+      "ecs:DescribeServiceDeployments",
+      "ecs:StopServiceDeployment",
+    ]
+    # AWS requires both resource types for these actions: the service and its service deployments.
+    resources = concat(
+      var.ecs_service_arns,
+      [for arn in var.ecs_service_arns : "${replace(arn, ":service/", ":service-deployment/")}/*"],
+    )
+  }
+
+  # Preflight: a deployment alarm already in ALARM would be ignored by ECS for the whole deployment.
+  # Scoped to the environment's own alarms (DescribeAlarms supports alarm resources; only composite
+  # alarms would need "*").
+  statement {
+    sid       = "ReadDeploymentAlarms"
+    actions   = ["cloudwatch:DescribeAlarms"]
+    resources = var.deployment_alarm_arns
+  }
+
   # Registering a task definition hands its roles to ECS; only these roles, only to ECS tasks.
   statement {
     sid       = "PassTaskRoles"

@@ -43,6 +43,8 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(EndpointRequest.to("health", "info")).permitAll()
                         .requestMatchers("/error").permitAll()
+                        // Build commit only (VersionController): lets a deployment prove which version answered.
+                        .requestMatchers(HttpMethod.GET, "/api/version").permitAll()
                         // Only reachable when springdoc is enabled (local profile); 404 otherwise.
                         .requestMatchers(HttpMethod.GET, "/v3/api-docs/**", "/swagger-ui.html", "/swagger-ui/**").permitAll()
                         .requestMatchers(HttpMethod.POST,

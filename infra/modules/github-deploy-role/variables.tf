@@ -40,3 +40,8 @@ variable "ecs_service_arns" {
 variable "passable_role_arns" {
   type = list(string)
 }
+
+variable "deployment_alarm_arns" {
+  description = "Blue/green rollback alarms the deploy pipeline checks before it starts."
+  type        = list(string)
+}

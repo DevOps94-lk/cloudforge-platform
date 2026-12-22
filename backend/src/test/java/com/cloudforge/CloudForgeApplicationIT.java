@@ -49,6 +49,14 @@ class CloudForgeApplicationIT {
     }
 
     @Test
+    void versionIsPublicAndReportsOnlyTheBuildRevision() throws Exception {
+        mockMvc.perform(get("/api/version"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.revision").value("unknown"))
+                .andExpect(jsonPath("$.length()").value(1));
+    }
+
+    @Test
     void otherActuatorEndpointsRequireAuthentication() throws Exception {
         mockMvc.perform(get("/actuator/metrics"))
                 .andExpect(status().isUnauthorized());

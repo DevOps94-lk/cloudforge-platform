@@ -14,8 +14,9 @@ merge to main (application or CI change; docs/Terraform-only merges publish and 
           │      verify it exactly as a deployment will
           └─► deploy-staging (deploy.yml)                  never pushes, never signs
                  resolve :<commit-sha> to digests once, verify provenance of those digests
-                 roll out backend, then frontend, pinned @sha256:<digest>; wait for COMPLETED
-                 check the public URL (page 200, API 401)
+                 blue/green: backend, then frontend, pinned @sha256:<digest>
+                 during the bake: release check through CloudFront (this commit answered, page +
+                 bundle load, test user signs in); then both bakes end and the digests are confirmed
 
 Actions → Deploy → Run workflow (environment: production, image_tag: <sha staging runs>)
    └─► "production" environment approval (required reviewer) ─► verify provenance ─► same rollout, same digests
@@ -28,11 +29,11 @@ Actions → Deploy → Run workflow (environment: production, image_tag: <sha st
 | **Build once, promote** | Staging gets the images the CI run built and smoke-tested, loaded from the run's artifacts, not rebuilt. Production deploys the same digests. ECR tags are immutable, so a SHA can't be overwritten. |
 | **Continuous delivery, not deployment** | Staging is automatic. Production needs one click plus an approval, which the study's evidence (and AWS's definition) recommends at this size. |
 | **No stored cloud credentials** | OIDC: the job gets 1-hour credentials for the environment's deploy role. That role trusts only `repo:DevOps94-lk@207823658/cloudforge-platform@1496546530:environment:<env>`, so a job gets AWS access only after the environment's protection rules pass. |
-| **Least privilege** | The deploy role can push or pull two ECR repositories, register and tag task definitions, update its own two services, and pass its two task roles to ECS. Production's role can't push images at all. Pull requests get no AWS, signing or attestation permission. |
+| **Least privilege** | The deploy role can push or pull two ECR repositories, register and tag task definitions, update its own two services, follow and stop their deployments, and pass its two task roles to ECS. Production's role can't push images at all. Pull requests get no AWS, signing or attestation permission. |
 | **Only CI-built images run** | Provenance is signed in `_publish.yml`, which runs only for pushes to `main` after every required check. Every deployment (staging, production, rollback) verifies it first, and verification accepts only provenance signed by `_publish.yml`, for `refs/heads/main`, at the exact commit being deployed, on a GitHub-hosted runner, naming `cloudforge-<component>` with the exact digest. `deploy.yml` can verify but can't produce acceptable provenance. No signing key exists to leak. |
 | **Deploy what was verified** | The tag is resolved to a digest once; that digest is verified and written into the task definition (`…/cloudforge-backend@sha256:…`). A tag can't move between verification and deployment. |
 | **Fail closed** | A missing image, an unverifiable image, any unexpected AWS error, or an unexpected task definition stops the run with the reason. "Image not found" is the only ECR error treated as "not there yet". |
-| **Fail safe** | ECS's circuit breaker rolls back by itself if new tasks never become healthy. `ecs-deploy.sh` notices that, restores any service it already updated, and fails the run. |
+| **Fail safe** | Blue/green: the new version (green) starts next to the running one (blue), and blue keeps its tasks until the bake time is over. A 5xx alarm or a failed release check during the bake moves traffic back to blue in seconds. `ecs-deploy.sh` also puts back any service it already updated, and fails the run. |
 | **One deployment at a time** | Per-environment queue: deployments wait and never interrupt each other (see [Concurrency](#concurrency)). |
 
 ## Publish
@@ -99,22 +100,57 @@ read and run on its own.
 2. **Verify** (above). Outputs the two verified digests.
 3. **Deploy** (`ecs-deploy.sh <environment> <sha>`, with the verified digests). It validates the environment
    name, the full 40-character SHA and both digests (manual runs take free text, so nothing reaches a command
-   unchecked), and that both ECS services exist and are `ACTIVE`. Then, for backend, then frontend:
-   1. Record the service's current task definition (for rollback).
-   2. Read the family's latest task definition with its tags; Terraform owns everything except the image.
-      It must have exactly one container, named after the component.
-   3. Register a new revision with only the image changed, to `…/cloudforge-<component>@sha256:<digest>`,
-      keeping the tags (except AWS-reserved `aws:*`). Check the registered revision really has that image.
-   4. Update the service, then poll until the rollout is `COMPLETED` on that revision and running = desired.
-      - Different PRIMARY revision: the circuit breaker rolled back.
-      - `FAILED`, no progress within `DEPLOY_ROLLOUT_TIMEOUT` (900 s), or 3 consecutive AWS errors: failure.
+   unchecked), and that `APP_URL` is set (every environment). Both services use **ECS native blue/green**
+   (no CodeDeploy). *Blue* is the revision serving now, *green* the new one. Each service has two target
+   groups (`<name>-be` / `<name>-be-green`, `<name>-fe` / `<name>-fe-green`) and ECS **alternates** them:
+   after a release the live version may be in either one, so the names don't say which version is live.
+   0. **Preflight, before any change.** Both services exist, are `ACTIVE`, use `BLUE_GREEN`, and have their
+      deployment alarm with rollback enabled. No deployment alarm is already in `ALARM`: ECS ignores alarms
+      that are firing when a deployment starts, so that release would have no automatic rollback. (A manual
+      run can override this with `ignore_active_alarms`, only to ship a fix.) The bake time must fit the
+      time budget (below).
+   1. For backend, then frontend:
+      1. Record the service's current task definition (for rollback).
+      2. Read the family's latest task definition with its tags; Terraform owns everything except the image.
+         It must have exactly one container, named after the component.
+      3. Register a new revision with only the image changed, to `…/cloudforge-<component>@sha256:<digest>`,
+         keeping the tags (except AWS-reserved `aws:*`). Check the registered revision really has that image.
+      4. Update the service. ECS starts green tasks in whichever target group is idle, waits until they are
+         healthy, then moves the ALB listener rule's weights from blue's group to green's (100/0 → 0/100).
+      5. The script follows that one *service deployment* (`describe-service-deployments`) until production
+         traffic is on green. Blue's tasks keep running.
+      - **Retry** (automatic mode, after a cancelled or failed attempt): if the service already runs this
+        image, the deployment an earlier attempt started is followed to the end like a new one. A release is
+        never reported done (and staging never writes its receipt) while ECS could still roll it back.
+   2. **Release check, during the bake.** Through CloudFront, like a user (up to 6 tries):
+      - `/` is HTML and the JavaScript bundle it references loads with a JavaScript content type.
+      - `/version.json` (frontend) and `/api/version` (backend) both report **this commit**. This proves the
+        new version answered: a 200 alone proves nothing, because nginx answers unknown paths with the page.
+      - An anonymous `/api/users/me` gets 401.
+      - The **smoke-test user** signs in and `/api/users/me` returns that user, which exercises the backend
+        and the database. The password and the session token never reach a command line or the log.
+   3. **Bake.** For `deployment_bake_time_minutes` (Terraform, default 10) ECS keeps blue ready. If the
+      component's 5xx alarm (`<name>-<component>-deployment-5xx`, more than 5 target 5xx per minute for 2
+      minutes) fires, ECS moves traffic back to blue by itself. The script waits until both deployments are
+      `SUCCESSFUL`; only then are the blue tasks stopped.
+   4. **Running images.** After both bakes, each service must run exactly the verified digest before the
+      release counts (and before staging records it for production).
    - Backend goes first, so a new frontend never calls an older API.
-   - **On any failure** after a service was updated, every updated service is put back on its recorded task
-     definition (newest first), and the run fails. See [Recovery](#recovery).
-4. **Public check.** When the environment variable `APP_URL` is set: through CloudFront, `/` must answer 200 and
-   `/api/users/me` must answer 401. That proves both routes and that authentication is on.
+   - Failures: ECS rolled back, `ROLLBACK_FAILED`, no traffic shift within `DEPLOY_ROLLOUT_TIMEOUT` (900 s),
+     the bake not ending within bake time + that timeout, 3 consecutive AWS errors, a failed release check, or an unexpected running image.
+   - **On any failure** every updated service goes back to blue, newest first, and the run fails. Each
+     recovery is followed to the end and the service's running revision is checked. See [Recovery](#recovery).
+   - **Time budget.** The deploy role's session lasts 60 minutes. The script may use 50 of them
+     (`DEPLOY_TIME_BUDGET`) and keeps the last 15 of those for recovery (`DEPLOY_RECOVERY_RESERVE`): moving
+     forward stops in time to move back. Terraform allows a bake time of 5–15 minutes; preflight refuses one
+     that cannot fit.
 
-Staging requires APP_URL. After both services and the public smoke check pass, the staging role writes a create-only SSM parameter at /cloudforge/staging/releases/<sha> containing both verified digests. Superseded runs skip this step. Production checks that exact pair before updating ECS, including on rollback. Previously published releases must successfully run through staging once to qualify. Apply the global and both environment Terraform roots before enabling the updated pipeline. Parameter Store consumes one standard parameter per staged commit.
+**Database migrations run when the backend starts.** With blue/green, green migrates the shared database
+while blue is still serving, and blue keeps serving if green is rolled back. So every migration must be
+backward compatible (expand/contract): add first, stop using in a later release, remove in a release after
+that. Never drop or rename a column in the release that stops using it.
+
+After both services finished (bake time over) and the public smoke check passed, the staging role writes a create-only SSM parameter at /cloudforge/staging/releases/<sha> containing both verified digests. Superseded runs skip this step. Production checks that exact pair before updating ECS, including on rollback. Previously published releases must successfully run through staging once to qualify. Apply the global and both environment Terraform roots before enabling the updated pipeline. Parameter Store consumes one standard parameter per staged commit.
 
 The job summary lists every service with its deployed SHA and digest.
 
@@ -132,7 +168,7 @@ The job summary lists every service with its deployed SHA and digest.
 |---|---|---|
 | `ci.yml` (pull request) | `ci-pr-<number>` | A new commit cancels that PR's previous run |
 | `ci.yml` (push to `main`, manual) | `ci-run-<run id>` | Never cancelled or replaced: every merged commit is validated and published |
-| `deploy.yml` | `deploy-<environment>` | `cancel-in-progress: false`, `queue: max`: deployments run one at a time in order (up to 100 waiting); none is interrupted or dropped |
+| `deploy.yml` | `deploy-<environment>` | `cancel-in-progress: false`, `queue: max`: deployments run one at a time in order (up to 100 waiting); none is interrupted or dropped. The job may take up to 75 minutes, since each deployment waits out its bake time |
 
 Without `queue: max`, GitHub keeps only one pending run per group and cancels the older pending one. With
 three quick merges, the middle deployment would vanish (shown as cancelled). With the queue they all run in
@@ -142,12 +178,17 @@ order, and automatic mode skips any that has become older than what staging runs
 
 | Situation | What happens / what to do |
 |---|---|
-| New tasks never become healthy | The circuit breaker rolls the service back; the script restores any service it already updated (e.g. backend when frontend fails) and the run is red |
-| Rollout times out or AWS keeps failing | Same: updated services are restored, the run is red with the reason |
-| A restore itself fails | The run says which service and which task definition to restore. Run Deploy manually with the previous commit, or update the service in the ECS console |
-| Public URL check fails | Not rolled back automatically (ECS reports healthy tasks). Look at CloudFront and the ALB, then run Deploy manually with the previous commit if needed |
+| Green tasks never become healthy | Traffic never leaves blue. ECS stops the deployment (or the script does after the timeout); any service already updated (e.g. backend when frontend fails) goes back to blue and the run is red |
+| 5xx alarm during the bake | ECS moves traffic back to blue by itself. The script puts back the other service too, and the run is red |
+| Release check fails during the bake (wrong version answered, page or bundle broken, test user can't sign in) | The script stops both deployments with `stop-service-deployment --stop-type ROLLBACK`: traffic returns to blue, which is still running |
+| Deployment already finished, then something fails | (e.g. the frontend fails after the backend has baked) The finished service is updated back to its recorded task definition — a new blue/green deployment, followed to the end; then the script checks the service really runs that revision |
+| A retry finds a deployment an earlier attempt started | Followed to the end. If ECS rolls it back, the run is red. If it had already finished and something else fails, the run cannot know its previous revision: it says so, and the service must be restored by hand |
+| A deployment alarm is already firing | Preflight refuses, nothing changes. Fix the cause; to ship the fix itself, run Deploy manually with `ignore_active_alarms` (no alarm rollback for that one deployment) |
+| Credentials about to expire | Forward waits stop 15 minutes early so recovery can still run. If recovery cannot finish either, the run names each service whose rollback is incomplete |
+| Timeout or AWS keeps failing | Same: updated services go back to blue, the run is red with the reason |
+| A restore itself fails (`ROLLBACK_FAILED`) | The run says which service and which task definition to restore. Run Deploy manually with the previous commit, or check the deployment in the ECS console (service → Deployments) |
 | Healthy but wrong (a bug) | Actions → **Deploy** → Run workflow, same environment, the **previous** commit SHA (the job summary of the previous run shows it). Manual mode deploys it even though it is older |
-| Database migration involved | **Not rolled back.** Restoring task definitions leaves migrations applied (the run warns about this). Rolling back code is only safe if migrations followed expand/contract. Never drop or rename a column in the release that stops using it |
+| Database migration involved | **Not rolled back.** Going back to blue leaves migrations applied (the run warns about this). This is only safe because migrations follow expand/contract (see above) |
 
 ECR automatically expires only untagged images. Tagged releases remain available to running tasks and rollbacks, so registry storage grows with releases.
 
@@ -157,6 +198,9 @@ ECR automatically expires only untagged images. Tagged releases remain available
    - Variables:
      - `AWS_DEPLOY_ROLE_ARN`: Terraform output `deploy_role_arn` of `infra/envs/staging`
      - `APP_URL`: Terraform output `url`, without a trailing slash
+     - `SMOKE_TEST_EMAIL`: the smoke-test user (below)
+   - Secret: `SMOKE_TEST_PASSWORD`: that user's password. Optional for staging (the run warns and skips the
+     signed-in check), **required for production**.
    - Deployment branches: **Selected branches → `main`**. This also protects publishing, which uses this
      environment.
 2. **Environment `production`:** the same variables from `infra/envs/production`, plus:
@@ -168,15 +212,31 @@ ECR automatically expires only untagged images. Tagged releases remain available
    - `CD_STAGING_ENABLED`: `true`. Turns on publishing and the automatic staging deployment. Until then CI
      never touches AWS.
 
-None of these are secrets: role ARNs, URLs and account IDs aren't credentials. No AWS secret is stored in GitHub at all.
+**Smoke-test user**, once per environment: as a platform admin, invite a dedicated address (for example
+`smoke-staging@…`) with only the `ENGINEER` role, no team and no manager, and register it with a long
+random password. The release check only signs in and reads its own profile. Rotate the password like any
+other secret.
+
+Apart from `SMOKE_TEST_PASSWORD`, none of these are secrets: role ARNs, URLs and account IDs aren't credentials. No AWS secret is stored in GitHub at all.
 
 ## Not yet proven
 
-Everything here has passed actionlint, ShellCheck, zizmor and the mocked script tests
-(`.github/scripts/tests/run-tests.sh`), but has **not run against AWS or GitHub yet**. Check on the first
-real publish and deployment:
+Proven by the first real staging deployment (rolling strategy, before blue/green): the OIDC subject of the
+publish job, `gh attestation verify` on an `oci://…@sha256:` ECR reference with `GITHUB_TOKEN`,
+`register-task-definition` with tags, and the staging receipt.
 
-- The OIDC subject of the `deployment: false` publish job is still `…:environment:staging` (the role trusts only that).
-- `gh attestation verify` with `GITHUB_TOKEN` (`attestations: read`) reads the attestations, and works on an
-  `oci://…@sha256:` ECR reference.
-- `register-task-definition` with tags succeeds with the role's `ecs:TagResource` permission.
+The **blue/green** changes have passed `terraform validate`, actionlint, ShellCheck, zizmor and the mocked
+script tests (`.github/scripts/tests/run-tests.sh`), but have **not run against AWS yet**. Check on the first
+real blue/green deployment:
+
+- The deploy role can call `ecs:DescribeServiceDeployments` and `ecs:StopServiceDeployment` with its scope
+  (the two services and their `service-deployment/<cluster>/<service>/*` ARNs, as AWS documents both as
+  required), and `cloudwatch:DescribeAlarms` scoped to the two deployment alarms.
+- `/api/version` and `/version.json` report the commit in the real images (`REVISION` build argument), and
+  the smoke-test user's sign-in works through CloudFront.
+- Target groups alternate correctly over two releases in a row (A → B → C), with a `terraform plan` between.
+- The deployment circuit breaker is accepted together with `BLUE_GREEN`.
+- `terraform plan` right after a deployment shows no drift on the services' `load_balancer` blocks or on the
+  listener rules (rule actions are ignored on purpose, because ECS changes the weights).
+- The 5xx alarm rolls a deployment back (try once on staging with a deliberately broken release).
+- Migrating an existing rolling service in place. Staging is rebuilt from scratch, so this is not needed now.

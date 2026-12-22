@@ -128,9 +128,9 @@ terraform output
 
 | Task | How |
 |---|---|
-| Deploy a new version | The CD workflow does it: it registers a new task definition revision with the new image and updates the service. Terraform ignores which revision a service runs. |
+| Deploy a new version | The CD workflow does it: it registers a new task definition revision with the new image and updates the service. ECS deploys it **blue/green**: new tasks start in whichever of the service's two target groups is idle (ECS alternates them, so `*-green` is not always the new one), the listener rule moves traffic over, and the old tasks stay ready for `deployment_bake_time_minutes` (default 10, allowed 5–15 so a deployment and its rollback fit the deploy role's 60-minute session). Terraform ignores which revision a service runs and the listener rule weights. Database migrations must be backward compatible (expand/contract), because the old version keeps running against the migrated database. |
 | Change CPU, memory or environment variables | Edit Terraform and apply. That registers a new revision; the next deployment rolls it out. |
-| Roll back | Redeploy an earlier commit SHA. ECS also rolls back by itself when new tasks fail their health checks (deployment circuit breaker). |
+| Roll back | During the bake, ECS moves traffic back to the old tasks by itself when the `<name>-<component>-deployment-5xx` alarm fires, and the CD script does the same when its release check fails (wrong version answered, page broken, test user cannot sign in). After the bake, redeploy an earlier commit SHA. |
 | Rotate the DB password | Increase `password_version` in `modules/database`, apply, then redeploy the backend. |
 | Rotate the JWT key | Increase `jwt_secret_version`, apply, redeploy. Everyone is signed out. |
 | Enable real AWS provisioning | Attach the needed policy to the role named by the `backend_task_role_name` output, and set `CLOUDFORGE_PROVISIONING_AWS_MODE`. |

@@ -105,6 +105,10 @@ ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75.0 -XX:InitialRAMPercentage=50.0 -
     TZ=UTC \
     SERVER_PORT=8080
 
+# The commit this image was built from, served at GET /api/version (cloudforge.build.revision) so a
+# deployment can prove which version answered. CI passes REVISION=<commit SHA>.
+ENV CLOUDFORGE_BUILD_REVISION=${REVISION}
+
 USER 10001:10001
 
 # The root filesystem is read-only in production, so /tmp (Tomcat work dir, java.io.tmpdir) is a

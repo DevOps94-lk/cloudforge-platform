@@ -64,7 +64,7 @@ Logic longer than a few lines lives here, so it can run locally and is checked b
 | `smoke-test-backend-image.sh`, `smoke-test-frontend-image.sh` | `_images.yml` | Run the image hardened (read-only, non-root, no capabilities) and check it answers |
 | `ecr-push-images.sh` | `_publish.yml` | Push the tested image tars to ECR and check the pushed manifest is the tested image; recover unsigned tags only when independently pushing the tested tar reproduces the exact digest |
 | `verify-image-provenance.sh` | `_publish.yml`, `deploy.yml` | Resolve both tags to digests once, `gh attestation verify` them (signer `_publish.yml`, `main`, exact commit); output the digests |
-| `ecs-deploy.sh` | `deploy.yml` | Register task definitions pinned by digest, roll out backend then frontend, restore updated services on failure |
+| `ecs-deploy.sh` | `deploy.yml` | Register task definitions pinned by digest, start ECS blue/green deployments (backend then frontend), check through CloudFront during the bake that this commit answered and works (page, bundle, versions, test-user sign-in), wait for both to finish, confirm the running digests, roll updated services back to blue on failure |
 | `lib/ecr.sh` | the three scripts above | Shared helpers: ECR digest lookup (only "image not found" counts as missing), manifest IDs, provenance verification |
 | `tests/run-tests.sh` | `_workflow-lint.yml` | Scenario tests for the scripts above with mocked `aws`, `docker` and `gh` (no cloud access) |
 

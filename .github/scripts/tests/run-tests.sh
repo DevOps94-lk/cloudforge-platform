@@ -60,26 +60,65 @@ case "$1 $2" in
     [[ -f "$f" ]] || { echo "An error occurred (ImageNotFoundException)" >&2; exit 254; }
     cat "$f" ;;
   "ecs describe-services")
+    # ecs/<svc>/current: task definition serving traffic; ecs/<svc>/deployment: current deployment.
     svc=$(arg --services "$@"); d="$S/ecs/$svc"
     [[ -f "$S/ecs-error" ]] && { cat "$S/ecs-error" >&2; exit 254; }
     if [[ ! -d "$d" ]]; then
       echo '{"services":[],"failures":[{"arn":"x","reason":"MISSING"}]}'; exit 0
     fi
-    current=$(cat "$d/current"); pending=$(cat "$d/pending" 2>/dev/null || echo "$current")
-    behaviour=$(cat "$d/behaviour" 2>/dev/null || echo complete)
-    [[ "$pending" == "$current" ]] && behaviour=complete
-    case "$behaviour" in
-      complete) primary="$pending"; state=COMPLETED; echo "$pending" >"$d/current" ;;
-      rollback) primary="$current"; state=COMPLETED; rm -f "$d/pending" ;;
-      fail)     primary="$pending"; state=FAILED ;;
-      never)    primary="$pending"; state=IN_PROGRESS ;;
-    esac
-    jq -n --arg td "$primary" --arg state "$state" \
+    # ecs/<svc>/strategy (default BLUE_GREEN), bake (minutes, default 0), alarms-off (no rollback alarm)
+    jq -n --arg td "$(cat "$d/current")" --arg dep "$(cat "$d/deployment" 2>/dev/null)" \
+      --arg strategy "$(cat "$d/strategy" 2>/dev/null || echo BLUE_GREEN)" \
+      --arg bake "$(cat "$d/bake" 2>/dev/null || echo 0)" --arg svc "$svc" \
+      --argjson alarm "$([[ -f "$d/alarms-off" ]] && echo false || echo true)" \
       '{failures: [], services: [{status: "ACTIVE", taskDefinition: $td,
-        deployments: [{status: "PRIMARY", taskDefinition: $td, rolloutState: $state, runningCount: 1, desiredCount: 1}]}]}' ;;
+        deploymentConfiguration: {strategy: $strategy, bakeTimeInMinutes: $bake,
+          alarms: {alarmNames: ["cloudforge-staging-\($svc)-deployment-5xx"], enable: $alarm, rollback: $alarm}},
+        currentServiceDeployment: (if $dep == "" then null else $dep end)}]}' ;;
+  "cloudwatch describe-alarms")
+    # alarm-state: StateValue of every alarm (default OK)
+    names=(); collect=0
+    for a in "${@:3}"; do
+      case "$a" in
+        --alarm-names) collect=1 ;;
+        --*) collect=0 ;;
+        *) if ((collect)); then names+=("$a"); fi ;;
+      esac
+    done
+    printf '%s\n' "${names[@]}" | jq -R . | jq -s --arg state "$(cat "$S/alarm-state" 2>/dev/null || echo OK)" \
+      '{MetricAlarms: map({AlarmName: ., StateValue: $state})}' ;;
+  "ecs describe-service-deployments")
+    # A deployment walks SCALE_UP → BAKE_TIME → SUCCESSFUL, one step per poll. ecs/<svc>/behaviour:
+    #   complete (default) · rollback: ECS rolls back by itself · never: stuck before traffic moves
+    #   · bake-forever: stays in BAKE_TIME · late-rollback: traffic moves, then the alarm rolls it back
+    id=$(arg --service-deployment-arns "$@"); id="${id##*/}"; f="$S/deployments/$id"
+    [[ -d "$f" ]] || { echo '{"serviceDeployments":[],"failures":[{"reason":"MISSING"}]}'; exit 0; }
+    svc=$(cat "$f/service"); n=$(( $(cat "$f/polls") + 1 )); echo "$n" >"$f/polls"
+    behaviour=$(cat "$f/behaviour"); stopped=$(cat "$f/stopped" 2>/dev/null || true)
+    if [[ "$stopped" == ROLLBACK ]]; then status=ROLLBACK_SUCCESSFUL; stage=-
+    else
+      case "$behaviour:$n" in
+        rollback:1 | never:* | complete:1 | bake-forever:1 | late-rollback:1) status=IN_PROGRESS; stage=SCALE_UP ;;
+        late-rollback:2) status=IN_PROGRESS; stage=BAKE_TIME ;;
+        late-rollback:*) status=ROLLBACK_SUCCESSFUL; stage=-; reason="alarm deployment-5xx is in ALARM" ;;
+        rollback:*) status=ROLLBACK_SUCCESSFUL; stage=-; reason="alarm deployment-5xx is in ALARM" ;;
+        bake-forever:*) status=IN_PROGRESS; stage=BAKE_TIME ;;
+        complete:2) status=IN_PROGRESS; stage=BAKE_TIME ;;
+        complete:*) status=SUCCESSFUL; stage=- ;;
+      esac
+    fi
+    case "$status:$stage" in
+      IN_PROGRESS:BAKE_TIME | SUCCESSFUL:*) cp "$f/target" "$S/ecs/$svc/current" ;;
+      ROLLBACK_SUCCESSFUL:*) cp "$f/source" "$S/ecs/$svc/current" ;;
+    esac
+    jq -n --arg s "$status" --arg st "$stage" --arg r "${reason:-}" \
+      '{failures: [], serviceDeployments: [{status: $s, statusReason: $r} + (if $st == "-" then {} else {lifecycleStage: $st} end)]}' ;;
+  "ecs stop-service-deployment")
+    id=$(arg --service-deployment-arn "$@"); echo "$(arg --stop-type "$@")" >"$S/deployments/${id##*/}/stopped"
+    echo "stopped ${id##*/}" >>"$S/stops" ;;
   "ecs describe-task-definition")
     td=$(arg --task-definition "$@"); key="${td##*/}"; key="${key%%:*}"
-    if [[ "$td" == *:* && "$td" == arn:* ]]; then f="$S/td/by-arn/$(basename "$td")"; else f="$S/td/$key.json"; fi
+    if [[ "$td" == *:* && "$td" == arn:* ]]; then f="$S/td/by-arn/$(basename "$td" | tr ':' '_')"; else f="$S/td/$key.json"; fi
     [[ -f "$f" ]] || { echo "An error occurred (ClientException) Unable to describe task definition." >&2; exit 254; }
     cat "$f" ;;
   "ecs register-task-definition")
@@ -88,12 +127,19 @@ case "$1 $2" in
     arn="arn:aws:ecs:ap-south-1:123456789012:task-definition/$family:$n"
     jq -c . <<<"$input" >"$S/registered-$family.json"
     out=$(jq --arg arn "$arn" '{taskDefinition: (del(.tags) + {taskDefinitionArn: $arn})}' <<<"$input")
-    mkdir -p "$S/td/by-arn"; echo "$out" >"$S/td/by-arn/$family:$n"; echo "$out" ;;
+    mkdir -p "$S/td/by-arn"; echo "$out" >"$S/td/by-arn/${family}_$n"; echo "$out" ;;
   "ecs update-service")
     svc=$(arg --service "$@"); td=$(arg --task-definition "$@")
     echo "$svc $td" >>"$S/updates"
-    echo "$td" >"$S/ecs/$svc/pending"
-    echo "arn:aws:ecs:ap-south-1:123456789012:service/x/$svc" ;;
+    n=$(( $(cat "$S/deployments/.count" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$S/deployments/.count"
+    f="$S/deployments/$n"; mkdir -p "$f"
+    echo "$svc" >"$f/service"; echo "$td" >"$f/target"; cp "$S/ecs/$svc/current" "$f/source"; echo 0 >"$f/polls"
+    # A redeploy (rollback of a finished deployment) always completes.
+    if [[ -f "$S/ecs/$svc/deployment" ]]; then echo complete >"$f/behaviour"
+    else cat "$S/ecs/$svc/behaviour" 2>/dev/null >"$f/behaviour" || echo complete >"$f/behaviour"; fi
+    arn="arn:aws:ecs:ap-south-1:123456789012:service-deployment/cloudforge-staging/$svc/$n"
+    echo "$arn" >"$S/ecs/$svc/deployment"
+    echo "$arn" ;;
   *) echo "mock aws: unexpected call: $*" >&2; exit 99 ;;
 esac
 MOCK
@@ -150,6 +196,55 @@ read -r name commit <"$f"
 digest="${ref##*@sha256:}"
 jq -n --arg name "$name" --arg d "$digest" '[{verificationResult: {statement: {subject: [{name: $name, digest: {sha256: $d}}]}}}]'
 MOCK
+cat >"$mockbin/curl" <<'MOCK'
+#!/usr/bin/env bash
+# Mock curl: a tiny CloudForge behind CloudFront, answering like nginx + the backend. $MOCK_STATE:
+#   site/revision            commit both versions report (frontend-revision / backend-revision override)
+#   site/no-version-json     /version.json is missing (nginx then serves the page, HTTP 200)
+#   site/no-bundle           the page references no JavaScript bundle
+#   site/user-email, site/user-password   the smoke-test user
+#   http-page, http-api      HTTP status of / and of an anonymous /api/users/me
+set -euo pipefail
+S="$MOCK_STATE"; W="$S/site"
+printf '%s\n' "$*" >>"$S/curl-args"
+out=/dev/null method=GET header="" data="" url=""
+while (($#)); do
+  case "$1" in
+    -o) out="$2"; shift ;;
+    -w | --max-time) shift ;;
+    -X) method="$2"; shift ;;
+    -H) if [[ "$2" == @- ]]; then header=$(cat); fi; shift ;;
+    --data-binary) if [[ "$2" == @- ]]; then data=$(cat); fi; shift ;;
+    -*) ;;
+    *) url="$1" ;;
+  esac
+  shift
+done
+echo "curl $method $url" >>"$S/calls"
+path="/${url#*://*/}"; [[ "$url" == *://*/* ]] || path=/
+reply() { printf '%s' "$3" >"$out"; printf '%s %s' "$1" "$2"; }
+rev() { cat "$W/$1-revision" 2>/dev/null || cat "$W/revision" 2>/dev/null || echo unknown; }
+page='<html><div id="root"></div></html>'
+[[ -f "$W/no-bundle" ]] || page='<html><script type="module" crossorigin src="/assets/index-Ab12_c.js"></script></html>'
+case "$method $path" in
+  "GET /") reply "$(cat "$S/http-page" 2>/dev/null || echo 200)" "text/html" "$page" ;;
+  "GET /assets/index-Ab12_c.js") reply 200 "application/javascript" "console.log(1)" ;;
+  "GET /version.json")
+    if [[ -f "$W/no-version-json" ]]; then reply 200 "text/html" "$page"
+    else reply 200 "application/json" "{\"revision\":\"$(rev frontend)\"}"; fi ;;
+  "GET /api/version") reply 200 "application/json" "{\"revision\":\"$(rev backend)\"}" ;;
+  "POST /api/auth/login")
+    if [[ -f "$W/user-email" ]] && jq -e --arg e "$(cat "$W/user-email")" --arg p "$(cat "$W/user-password")" \
+        '.email == $e and .password == $p' >/dev/null 2>&1 <<<"$data"; then
+      reply 200 "application/json" '{"accessToken":"tok-123","tokenType":"Bearer","expiresIn":600}'
+    else reply 401 "application/problem+json" '{"code":"BAD_CREDENTIALS"}'; fi ;;
+  "GET /api/users/me")
+    if [[ "$header" == "Authorization: Bearer tok-123" ]]; then
+      reply 200 "application/json" "{\"email\":\"$(cat "$W/user-email")\"}"
+    else reply "$(cat "$S/http-api" 2>/dev/null || echo 401)" "application/problem+json" '{"code":"AUTHENTICATION_REQUIRED"}'; fi ;;
+  *) reply 200 "text/html" "$page" ;; # nginx: unknown paths get the page
+esac
+MOCK
 chmod +x "$mockbin"/*
 
 # ---- harness --------------------------------------------------------------------------------------
@@ -157,7 +252,7 @@ chmod +x "$mockbin"/*
 new_state() {
   export MOCK_STATE="$work/state-$((passed + failed))"
   rm -rf "$MOCK_STATE"
-  mkdir -p "$MOCK_STATE"/{ecr/cloudforge-backend,ecr/cloudforge-frontend,manifests,attested,td,images}
+  mkdir -p "$MOCK_STATE"/{ecr/cloudforge-backend,ecr/cloudforge-frontend,manifests,attested,td,images,deployments}
   : >"$MOCK_STATE/calls"
   export RUNNER_TEMP="$MOCK_STATE/runner" GITHUB_OUTPUT="$MOCK_STATE/output" GITHUB_STEP_SUMMARY="$MOCK_STATE/summary"
   mkdir -p "$RUNNER_TEMP"
@@ -340,12 +435,12 @@ verify "verify: an image without provenance is refused" nonzero
 expect_output "Unverified image"
 done_test
 
-# ---- ecs-deploy.sh ----------------------------------------------------------------------------------
-# ecs_world [backend-image-tag]: two services on revision 1, task definitions with tags.
+# ---- ecs-deploy.sh (blue/green) -------------------------------------------------------------------
+# ecs_world [backend-image-tag]: two blue/green services on revision 1, task definitions with tags.
 ecs_world() {
   local running="${1:-$OLD_SHA}" c
   for c in backend frontend; do
-    mkdir -p "$MOCK_STATE/ecs/$c"
+    mkdir -p "$MOCK_STATE/ecs/$c" "$MOCK_STATE/td/by-arn"
     echo "arn:aws:ecs:ap-south-1:123456789012:task-definition/cloudforge-staging-$c:1" >"$MOCK_STATE/ecs/$c/current"
     jq -n --arg c "$c" --arg image "123456789012.dkr.ecr.ap-south-1.amazonaws.com/cloudforge-$c:$running" '{
       taskDefinition: {taskDefinitionArn: "arn:aws:ecs:ap-south-1:123456789012:task-definition/cloudforge-staging-\($c):1",
@@ -353,30 +448,210 @@ ecs_world() {
         containerDefinitions: [{name: $c, image: $image, essential: true}, {name: "log-router", image: "fluent-bit:3"}]},
       tags: [{key: "Project", value: "cloudforge"}, {key: "aws:cloudformation:stack-name", value: "x"}]}' \
       >"$MOCK_STATE/td/cloudforge-staging-$c.json"
-    mkdir -p "$MOCK_STATE/td/by-arn"; cp "$MOCK_STATE/td/cloudforge-staging-$c.json" "$MOCK_STATE/td/by-arn/cloudforge-staging-$c:1"
+    cp "$MOCK_STATE/td/cloudforge-staging-$c.json" "$MOCK_STATE/td/by-arn/cloudforge-staging-${c}_1"
   done
+  site_runs "$SHA"
 }
+TD1="arn:aws:ecs:ap-south-1:123456789012:task-definition/cloudforge-staging"
+# site_runs <commit>: what the public site reports (the deployed commit, once traffic moved)
+site_runs() { mkdir -p "$MOCK_STATE/site"; echo "$1" >"$MOCK_STATE/site/revision"; }
+# A short default rollout timeout makes a wait that never ends fail in seconds instead of
+# 15 minutes. Scenarios can still override it (later env assignments win).
 deploy() {
   local name="$1" expect="$2"
   shift 2
-  run "$name" "$expect" env BACKEND_IMAGE_DIGEST="$D_BACKEND" FRONTEND_IMAGE_DIGEST="$D_FRONTEND" "$@" \
+  run "$name" "$expect" env BACKEND_IMAGE_DIGEST="$D_BACKEND" FRONTEND_IMAGE_DIGEST="$D_FRONTEND" \
+    APP_URL=https://app.example DEPLOY_URL_RETRY_DELAY=0 DEPLOY_ROLLOUT_TIMEOUT=30 "$@" \
     "$scripts/ecs-deploy.sh" staging "$SHA"
 }
+expect_current() { expect_file "$MOCK_STATE/ecs/$1/current" "$2"; }
 
 new_state; ecs_world
-deploy "deploy: both services roll out by digest" 0
+deploy "deploy: both services switch traffic by digest, public check, bake time" 0
 expect_file "$MOCK_STATE/registered-cloudforge-staging-backend.json" "cloudforge-backend@$D_BACKEND"
 expect_file "$MOCK_STATE/registered-cloudforge-staging-backend.json" '"key":"Project"'
 [[ -z "$current" ]] || ! grep -q 'aws:cloudformation' "$MOCK_STATE/registered-cloudforge-staging-backend.json" || fail_test "aws:* tags must be dropped"
 [[ -z "$current" ]] || jq -e '.containerDefinitions[] | select(.name == "log-router") | .image == "fluent-bit:3"' \
   "$MOCK_STATE/registered-cloudforge-staging-backend.json" >/dev/null || fail_test "other containers must be unchanged"
-expect_file "$MOCK_STATE/updates" "frontend arn:aws:ecs:ap-south-1:123456789012:task-definition/cloudforge-staging-frontend:2"
-expect_file "$GITHUB_STEP_SUMMARY" "✅ healthy"
+expect_current backend "$TD1-backend:2"
+expect_current frontend "$TD1-frontend:2"
+expect_file "$MOCK_STATE/calls" "curl GET https://app.example/api/version"
+expect_file "$MOCK_STATE/calls" "curl GET https://app.example/version.json"
+expect_file "$MOCK_STATE/calls" "curl GET https://app.example/assets/index-Ab12_c.js"
+expect_file "$GITHUB_STEP_SUMMARY" "both versions = \`$SHA\`"
+expect_file "$GITHUB_STEP_SUMMARY" "no smoke-test user"
+expect_file "$GITHUB_STEP_SUMMARY" "both services run the verified digests"
+expect_file "$GITHUB_STEP_SUMMARY" "✅ live, bake time passed"
+expect_no_call "stop-service-deployment"
+# The public check runs while BOTH are baking: after the frontend switched, before any finished.
+# The public check runs while BOTH are baking: after the frontend's traffic switch, before the
+# script waits for the backend's bake time to end.
+[[ -z "$current" ]] || awk '/service-deployments.*frontend/ && !f {f=NR} /^curl/ && !c {c=NR}
+    /service-deployments.*backend/ {b=NR} END {exit !(f && c > f && b > c)}' \
+  "$MOCK_STATE/calls" || fail_test "public check must run between the frontend switch and the end of bake time"
 done_test
 
-# Simulate cancellation after the backend completed. A retry must finish the frontend.
 new_state; ecs_world
-active="$MOCK_STATE/td/by-arn/cloudforge-staging-backend:1"
+echo rollback >"$MOCK_STATE/ecs/frontend/behaviour"
+echo bake-forever >"$MOCK_STATE/ecs/backend/behaviour"
+deploy "deploy: ECS rolls frontend back; backend (baking) is rolled back at once" nonzero
+expect_output "frontend rolled back by ECS"
+expect_file "$MOCK_STATE/stops" "stopped 1"
+expect_current backend "$TD1-backend:1"
+expect_current frontend "$TD1-frontend:1"
+expect_output "Database not rolled back"
+expect_no_call "curl"
+done_test
+
+new_state; ecs_world
+echo bake-forever >"$MOCK_STATE/ecs/backend/behaviour"
+echo bake-forever >"$MOCK_STATE/ecs/frontend/behaviour"
+echo 503 >"$MOCK_STATE/http-page"
+deploy "deploy: a failed public check during bake time moves both back to blue" nonzero
+expect_output "Release check failed"
+expect_file "$MOCK_STATE/stops" "stopped 2"
+expect_file "$MOCK_STATE/stops" "stopped 1"
+expect_current backend "$TD1-backend:1"
+expect_current frontend "$TD1-frontend:1"
+expect_output "↩️ backend is back on"
+done_test
+
+new_state; ecs_world
+echo 503 >"$MOCK_STATE/http-api"
+# Here both deployments have already finished (bake time over, blue gone) when the rollback looks at
+# them, so stopping is impossible: each is deployed again with its previous revision.
+deploy "deploy: a finished deployment is redeployed with its previous revision" nonzero
+expect_output "Release check failed"
+expect_no_call "stop-service-deployment"
+expect_file "$MOCK_STATE/updates" "frontend $TD1-frontend:1"
+expect_file "$MOCK_STATE/updates" "backend $TD1-backend:1"
+expect_current backend "$TD1-backend:1"
+expect_current frontend "$TD1-frontend:1"
+# The recovery deployments are followed to the end (SUCCESSFUL), then the running revision checked.
+expect_output "↩️ backend is back on $TD1-backend:1"
+expect_output "↩️ frontend is back on $TD1-frontend:1"
+expect_file "$GITHUB_STEP_SUMMARY" "↩️ rolled back"
+done_test
+
+# --- release checks: prove which build answered, and that it works ---
+new_state; ecs_world
+echo bake-forever >"$MOCK_STATE/ecs/backend/behaviour"
+echo bake-forever >"$MOCK_STATE/ecs/frontend/behaviour"
+echo "$OLD_SHA" >"$MOCK_STATE/site/backend-revision"
+deploy "release check: the old backend answering (HTTP 200) is a failure, not a pass" nonzero
+expect_output "backend version: 200"
+expect_output "expected revision $SHA"
+expect_file "$MOCK_STATE/stops" "stopped 1"
+expect_file "$MOCK_STATE/stops" "stopped 2"
+done_test
+
+new_state; ecs_world
+echo bake-forever >"$MOCK_STATE/ecs/backend/behaviour"
+echo bake-forever >"$MOCK_STATE/ecs/frontend/behaviour"
+touch "$MOCK_STATE/site/no-version-json"
+deploy "release check: a missing version.json (nginx answers with the page, 200) fails" nonzero
+expect_output "frontend version: 200 text/html"
+done_test
+
+new_state; ecs_world
+echo bake-forever >"$MOCK_STATE/ecs/frontend/behaviour"
+touch "$MOCK_STATE/site/no-bundle"
+deploy "release check: a page without its JavaScript bundle fails" nonzero
+expect_output "no /assets/*.js bundle referenced"
+done_test
+
+new_state; ecs_world
+echo smoke@example.com >"$MOCK_STATE/site/user-email"; echo 'S3cret-pw!' >"$MOCK_STATE/site/user-password"
+deploy "release check: the smoke-test user signs in and reads its own profile" 0 \
+  SMOKE_TEST_EMAIL=smoke@example.com SMOKE_TEST_PASSWORD='S3cret-pw!'
+expect_file "$MOCK_STATE/calls" "curl POST https://app.example/api/auth/login"
+expect_file "$GITHUB_STEP_SUMMARY" "test user signed in"
+expect_output "::add-mask::tok-123"
+# Neither the password nor the session token may reach a command line or the log.
+[[ -z "$current" ]] || ! grep -qF 'S3cret-pw!' "$MOCK_STATE/curl-args" || fail_test "password on a curl command line"
+[[ -z "$current" ]] || ! grep -qF 'tok-123' "$MOCK_STATE/curl-args" || fail_test "token on a curl command line"
+[[ -z "$current" ]] || ! grep -qF 'S3cret-pw!' <<<"$output" || fail_test "password in the log"
+[[ -z "$current" ]] || ! grep -v '::add-mask::' <<<"$output" | grep -qF 'tok-123' || fail_test "token in the log"
+done_test
+
+new_state; ecs_world
+echo bake-forever >"$MOCK_STATE/ecs/backend/behaviour"
+echo bake-forever >"$MOCK_STATE/ecs/frontend/behaviour"
+echo smoke@example.com >"$MOCK_STATE/site/user-email"; echo 'right' >"$MOCK_STATE/site/user-password"
+deploy "release check: a smoke-test login that fails moves both back to blue" nonzero \
+  SMOKE_TEST_EMAIL=smoke@example.com SMOKE_TEST_PASSWORD=wrong
+expect_output "smoke-test login: HTTP 401"
+expect_file "$MOCK_STATE/stops" "stopped 1"
+done_test
+
+new_state; ecs_world
+run "deploy: production without the smoke-test user is refused" nonzero env BACKEND_IMAGE_DIGEST="$D_BACKEND" \
+  FRONTEND_IMAGE_DIGEST="$D_FRONTEND" APP_URL=https://app.example "$scripts/ecs-deploy.sh" production "$SHA"
+expect_output "Production needs the smoke-test user"
+expect_no_call "aws sts"
+done_test
+
+new_state; ecs_world
+echo never >"$MOCK_STATE/ecs/backend/behaviour"
+deploy "deploy: traffic that never moves times out and is rolled back" nonzero DEPLOY_ROLLOUT_TIMEOUT=1
+expect_output "backend deployment timed out"
+expect_file "$MOCK_STATE/stops" "stopped 1"
+expect_no_call "--service frontend"
+done_test
+
+new_state; ecs_world
+echo ROLLING >"$MOCK_STATE/ecs/backend/strategy"
+deploy "deploy: a service that is not blue/green is refused before any change" nonzero
+expect_output "does not use the BLUE_GREEN strategy"
+expect_no_call "register-task-definition"
+done_test
+
+new_state; ecs_world
+deploy "deploy: staging without APP_URL is refused" nonzero APP_URL=
+expect_output "APP_URL must be set"
+expect_no_call "aws sts"
+done_test
+
+new_state; ecs_world
+run "deploy: production without APP_URL is refused too" nonzero env BACKEND_IMAGE_DIGEST="$D_BACKEND" \
+  FRONTEND_IMAGE_DIGEST="$D_FRONTEND" APP_URL= SMOKE_TEST_EMAIL=smoke@example.com SMOKE_TEST_PASSWORD=x \
+  "$scripts/ecs-deploy.sh" production "$SHA"
+expect_output "APP_URL must be set"
+expect_no_call "aws sts"
+done_test
+
+new_state; ecs_world
+echo ALARM >"$MOCK_STATE/alarm-state"
+deploy "preflight: a deployment alarm already firing blocks the release (ECS would ignore it)" nonzero
+expect_output "Deployment alarm already firing"
+expect_no_call "register-task-definition"
+expect_no_call "update-service"
+done_test
+
+new_state; ecs_world
+echo ALARM >"$MOCK_STATE/alarm-state"
+deploy "preflight: ignore_active_alarms lets a manual fix through, with a warning" 0 DEPLOY_IGNORE_ACTIVE_ALARMS=true
+expect_output "Alarm protection off"
+expect_current backend "$TD1-backend:2"
+done_test
+
+new_state; ecs_world
+touch "$MOCK_STATE/ecs/frontend/alarms-off"
+deploy "preflight: a service without a rollback alarm is refused before any change" nonzero
+expect_output "No rollback alarm"
+expect_no_call "register-task-definition"
+done_test
+
+new_state; ecs_world
+echo 40 >"$MOCK_STATE/ecs/backend/bake"
+deploy "preflight: a bake time that cannot finish within the credentials is refused" nonzero
+expect_output "Bake time too long"
+expect_no_call "register-task-definition"
+done_test
+
+# Simulate cancellation after the backend switched. A retry must finish the frontend.
+new_state; ecs_world
+active="$MOCK_STATE/td/by-arn/cloudforge-staging-backend_1"
 jq --arg d "$D_BACKEND" '.taskDefinition.containerDefinitions[0].image |= (split(":")[0] + "@" + $d)' \
   "$active" >"$MOCK_STATE/backend-active"
 mv "$MOCK_STATE/backend-active" "$active"
@@ -386,9 +661,32 @@ expect_no_call "update-service --cluster cloudforge-staging --service backend"
 expect_file "$MOCK_STATE/updates" "frontend arn"
 done_test
 
+# Cancelled while the backend was baking; the retry finds the image live with its deployment still
+# running. The alarm then rolls it back: the retry must fail (no receipt), not report success.
+new_state; ecs_world
+active="$MOCK_STATE/td/by-arn/cloudforge-staging-backend_1"
+jq --arg d "$D_BACKEND" '.taskDefinition.containerDefinitions[0].image |= (split(":")[0] + "@" + $d)' \
+  "$active" >"$MOCK_STATE/backend-active"
+mv "$MOCK_STATE/backend-active" "$active"
+in_ecr cloudforge-backend "$SHA" "$D_BACKEND"
+earlier="$MOCK_STATE/deployments/7"
+mkdir -p "$earlier"
+echo backend >"$earlier/service"; echo "$TD1-backend:1" >"$earlier/target"; echo "$TD1-backend:0" >"$earlier/source"
+echo 0 >"$earlier/polls"; echo late-rollback >"$earlier/behaviour"
+echo "arn:aws:ecs:ap-south-1:123456789012:service-deployment/cloudforge-staging/backend/7" >"$MOCK_STATE/ecs/backend/deployment"
+deploy "retry: a deployment an earlier attempt started is followed to the end; a late rollback fails the run" \
+  nonzero DEPLOY_MODE=automatic
+expect_output "backend rolled back by ECS"
+expect_no_call "update-service --cluster cloudforge-staging --service backend"
+expect_output "↩️ frontend is back on $TD1-frontend:1"
+[[ -z "$current" ]] || ! grep -q '| backend |.*✅ live' "$GITHUB_STEP_SUMMARY" || fail_test "backend must not be reported live"
+done_test
+
 new_state; ecs_world; rm -rf "$MOCK_STATE/ecs/frontend"
-deploy "deploy: a missing service fails before any change" nonzero
+deploy "preflight: a missing service is refused before the backend changes" nonzero
 expect_output "ECS service not found"
+expect_no_call "register-task-definition"
+expect_no_call "update-service"
 done_test
 
 new_state; ecs_world
@@ -397,28 +695,6 @@ jq '.taskDefinition.containerDefinitions[0].name = "api"' "$MOCK_STATE/td/cloudf
 deploy "deploy: a task definition without the expected container fails" nonzero
 expect_output "exactly one container named backend, found 0"
 expect_no_call "register-task-definition"
-done_test
-
-new_state; ecs_world
-echo rollback >"$MOCK_STATE/ecs/frontend/behaviour"
-deploy "deploy: a circuit-breaker rollback of frontend restores backend too" nonzero
-expect_output "frontend rolled back"
-expect_file "$MOCK_STATE/updates" "backend arn:aws:ecs:ap-south-1:123456789012:task-definition/cloudforge-staging-backend:1"
-expect_output "Database not rolled back"
-done_test
-
-new_state; ecs_world
-echo never >"$MOCK_STATE/ecs/backend/behaviour"
-deploy "deploy: a rollout that never completes times out and is rolled back" nonzero DEPLOY_ROLLOUT_TIMEOUT=1
-expect_output "backend deployment timed out"
-expect_file "$MOCK_STATE/updates" "backend arn:aws:ecs:ap-south-1:123456789012:task-definition/cloudforge-staging-backend:1"
-expect_no_call "--service frontend"
-done_test
-
-new_state; ecs_world
-echo fail >"$MOCK_STATE/ecs/backend/behaviour"
-deploy "deploy: a FAILED rollout fails" nonzero
-expect_output "Rollout state FAILED"
 done_test
 
 new_state; ecs_world
@@ -454,7 +730,7 @@ read -r passed failed <"$work/counts"
 new_state; ecs_world "$second"
 ( cd "$history" && run "deploy: manual mode may deploy an older commit (rollback)" 0 \
     env BACKEND_IMAGE_DIGEST="$D_BACKEND" FRONTEND_IMAGE_DIGEST="$D_FRONTEND" DEPLOY_MODE=manual \
-    "$scripts/ecs-deploy.sh" staging "$first"
+    APP_URL=https://app.example DEPLOY_URL_RETRY_DELAY=0 "$scripts/ecs-deploy.sh" staging "$first"
   expect_no_call "describe-images"
   expect_file "$MOCK_STATE/updates" "backend arn"
   done_test

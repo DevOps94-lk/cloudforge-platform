@@ -24,6 +24,11 @@ output "service_arns" {
   value = [aws_ecs_service.backend.id, aws_ecs_service.frontend.id]
 }
 
+output "deployment_alarm_arns" {
+  description = "Blue/green rollback alarms (one per service)."
+  value       = [for alarm in aws_cloudwatch_metric_alarm.deployment_5xx : alarm.arn]
+}
+
 output "task_definition_families" {
   value = { backend = aws_ecs_task_definition.backend.family, frontend = aws_ecs_task_definition.frontend.family }
 }

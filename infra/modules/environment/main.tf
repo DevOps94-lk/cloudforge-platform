@@ -126,4 +126,6 @@ module "deploy_role" {
   allow_image_push    = var.allow_image_push
   ecs_service_arns    = module.app.service_arns
   passable_role_arns  = module.app.task_role_arns
+
+  deployment_alarm_arns = module.app.deployment_alarm_arns
 }

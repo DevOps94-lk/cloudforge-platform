@@ -58,6 +58,11 @@ COPY docker/nginx.conf /etc/nginx/nginx.conf
 COPY docker/security-headers.conf /etc/nginx/snippets/security-headers.conf
 COPY docker/default.conf.template /etc/nginx/templates/nginx/default.conf.template
 COPY --from=build /app/dist /usr/share/nginx/html
+# /version.json names the commit this image was built from, so a deployment can prove which version
+# answered (nginx serves a missing file as index.html with 200, so callers must parse it as JSON).
+# CI passes REVISION=<commit SHA>; anything else that could break the JSON is refused.
+RUN case "$REVISION" in *[!0-9A-Za-z._-]*|"") echo "invalid REVISION: $REVISION" >&2; exit 1 ;; esac \
+ && printf '{"revision":"%s"}\n' "$REVISION" >/usr/share/nginx/html/version.json
 
 # The entrypoint renders templates/nginx/*.template into /tmp/nginx/ at start-up, so /tmp is the only
 # writable path (read-only root filesystem friendly). Only CLOUDFORGE_* and the detected
