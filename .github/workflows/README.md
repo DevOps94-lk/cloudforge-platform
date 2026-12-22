@@ -65,8 +65,12 @@ Logic longer than a few lines lives here, so it can run locally and is checked b
 | `ecr-push-images.sh` | `_publish.yml` | Push the tested image tars to ECR and check the pushed manifest is the tested image; recover unsigned tags only when independently pushing the tested tar reproduces the exact digest |
 | `verify-image-provenance.sh` | `_publish.yml`, `deploy.yml` | Resolve both tags to digests once, `gh attestation verify` them (signer `_publish.yml`, `main`, exact commit); output the digests |
 | `ecs-deploy.sh` | `deploy.yml` | Register task definitions pinned by digest, start ECS blue/green deployments (backend then frontend), check through CloudFront during the bake that this commit answered and works (page, bundle, versions, test-user sign-in), wait for both to finish, confirm the running digests, roll updated services back to blue on failure |
-| `lib/ecr.sh` | the three scripts above | Shared helpers: ECR digest lookup (only "image not found" counts as missing), manifest IDs, provenance verification |
+| `staging-receipt.sh` | `deploy.yml` | Staging records the verified image pair after a release check with the signed-in user (create-only SSM parameter); production refuses any other pair |
+| `release-summary.sh` | `deploy.yml` (production) | Before the approval: the commit, its successful staging deployment, and forward/re-run/rollback compared with production (GitHub API and git only) |
+| `check_migrations.py` | `ci.yml` (`Backend / Migration safety`) | Refuses new Flyway migrations that would break the previous backend version during the bake or after a rollback, and edits to existing migrations |
+| `lib/ecr.sh` | `ecr-push-images.sh`, `verify-image-provenance.sh` | Shared helpers: ECR digest lookup (only "image not found" counts as missing), manifest IDs, provenance verification |
 | `tests/run-tests.sh` | `_workflow-lint.yml` | Scenario tests for the scripts above with mocked `aws`, `docker` and `gh` (no cloud access) |
+| `tests/test_check_migrations.py`, `tests/test_classify_changes.py` | `_workflow-lint.yml` | Unit tests of the two Python scripts |
 
 ## Conventions
 

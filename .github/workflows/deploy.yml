@@ -42,8 +42,33 @@ on:
 permissions: {}
 
 jobs:
+  # Production only: evidence for the reviewer, shown in this run's summary while the deploy job
+  # waits for approval (what ships, its staging deployment, forward or rollback). No AWS access.
+  release:
+    name: Release summary
+    if: inputs.environment == 'production'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      deployments: read # earlier staging and production deployments of this repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # compare the commit with main and with what production runs
+          persist-credentials: false
+
+      - name: Summarize the release request
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-summary.sh "$IMAGE_TAG"
+
   deploy:
     name: Deploy to ${{ inputs.environment }}
+    needs: release
+    # Staging skips the release summary; production needs it to pass.
+    if: ${{ !cancelled() && (needs.release.result == 'success' || (needs.release.result == 'skipped' && inputs.environment == 'staging')) }}
     runs-on: ubuntu-24.04
     # Blue/green: both traffic switches, the bake time and a possible rollback. ecs-deploy.sh keeps
     # every wait inside the deploy role's 60-minute session (DEPLOY_TIME_BUDGET), so this is a backstop.
@@ -117,8 +142,11 @@ jobs:
         # (Terraform: deployment_bake_time_minutes) must pass before the deployment counts as done.
         run: .github/scripts/ecs-deploy.sh "$ENVIRONMENT" "$IMAGE_TAG"
 
+      # Only a release checked with the signed-in smoke-test user qualifies for production.
       - name: Record the image pair that passed staging
-        if: inputs.environment == 'staging' && steps.rollout.outputs.superseded != 'true'
+        if: >-
+          inputs.environment == 'staging' && steps.rollout.outputs.superseded != 'true'
+          && steps.rollout.outputs.signed_in == 'true'
         env:
           IMAGE_TAG: ${{ inputs.image_tag }}
           BACKEND: ${{ steps.verify.outputs.backend-digest }}

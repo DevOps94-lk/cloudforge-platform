@@ -45,6 +45,9 @@ jobs:
       - name: Change detection tests
         run: python3 .github/scripts/tests/test_classify_changes.py
 
+      - name: Migration safety tests
+        run: python3 .github/scripts/tests/test_check_migrations.py
+
       - name: Script tests
         run: .github/scripts/tests/run-tests.sh
 

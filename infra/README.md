@@ -135,7 +135,7 @@ terraform output
 | Rotate the JWT key | Increase `jwt_secret_version`, apply, redeploy. Everyone is signed out. |
 | Enable real AWS provisioning | Attach the needed policy to the role named by the `backend_task_role_name` output, and set `CLOUDFORGE_PROVISIONING_AWS_MODE`. |
 | Custom domain | Issue an ACM certificate in **us-east-1**, then set `domain_name` and `acm_certificate_arn` and apply. Point DNS at `cloudfront_domain_name`. |
-| Tear down staging | `terraform destroy` in `envs/staging` (staging has no deletion protection). |
+| Tear down staging | `infra/scripts/staging.sh down` (set `CD_STAGING_ENABLED` to `false` first; the database is not kept). `status` lists what is left, `up [commit]` recreates it from images already in ECR. |
 
 ## Validating changes locally
 

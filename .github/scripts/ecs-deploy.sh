@@ -394,7 +394,7 @@ check_release() {
     if why=$(release_checks); then
       echo "release check $attempt: passed"
       echo "| release check | $app_url | | ✅ page + bundle, both versions = \`$tag\`, API 401 anonymous${smoke_email:+, test user signed in} |" >>"$summary"
-      [[ -n "$smoke_email" ]] || echo "| release check | | | ⚠️ no smoke-test user: login and data reads not checked |" >>"$summary"
+      [[ -n "$smoke_email" ]] || echo "| release check | | | ⚠️ no smoke-test user: login and data reads not checked, so this release cannot be promoted |" >>"$summary"
       return 0
     fi
     echo "release check $attempt: $why"
@@ -554,3 +554,9 @@ for component in "${components[@]}"; do
   finish_component "$component" || fail "$component"
 done
 confirm_running || fail "running images"
+
+# Only a release whose check included the signed-in user may be promoted (deploy.yml records the
+# staging receipt only with this output).
+if [[ -n "$smoke_email" ]]; then
+  echo "signed_in=true" >>"${GITHUB_OUTPUT:-/dev/null}"
+fi

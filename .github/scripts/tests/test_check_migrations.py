@@ -1,0 +1,128 @@
+import contextlib
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import check_migrations  # noqa: E402
+
+MIGRATIONS = Path("backend/src/main/resources/db/migration")
+
+
+class RulesTest(unittest.TestCase):
+    def test_expand_changes_are_safe(self):
+        for sql in [
+            "CREATE TABLE team_tag (id UUID PRIMARY KEY, name VARCHAR(80) NOT NULL);",
+            "ALTER TABLE app_user ADD COLUMN nickname VARCHAR(80);",
+            "ALTER TABLE app_user ADD COLUMN active BOOLEAN NOT NULL DEFAULT TRUE;",
+            "ALTER TABLE app_user ADD CONSTRAINT ck_name CHECK (name IS NOT NULL) NOT VALID;",
+            "CREATE INDEX ix_user_nick ON app_user (nickname);",
+            "-- DROP TABLE app_user; only a comment\nSELECT 1;",
+            "INSERT INTO setting (k, v) VALUES ('note', 'please rename later; drop column x');",
+            "CREATE FUNCTION f() RETURNS trigger AS $$ BEGIN TRUNCATE other; RETURN NULL; END $$ LANGUAGE plpgsql;",
+            "CREATE TRIGGER t BEFORE TRUNCATE ON audit_event FOR EACH STATEMENT EXECUTE FUNCTION f();",
+        ]:
+            with self.subTest(sql=sql):
+                self.assertEqual(check_migrations.problems(sql), [])
+
+    def test_contract_changes_are_found(self):
+        for sql in [
+            "DROP TABLE legacy;",
+            "ALTER TABLE app_user DROP COLUMN nickname;",
+            "ALTER TABLE app_user RENAME COLUMN nickname TO display_name;",
+            "ALTER TABLE app_user RENAME TO person;",
+            "ALTER TABLE app_user ALTER COLUMN age TYPE BIGINT;",
+            "ALTER TABLE app_user ALTER COLUMN age SET DATA TYPE BIGINT;",
+            "ALTER TABLE app_user ALTER COLUMN nickname SET NOT NULL;",
+            "ALTER TABLE app_user ADD COLUMN tenant UUID NOT NULL;",
+            "alter table app_user add tenant uuid not null;",
+            "ALTER TABLE app_user ADD COLUMN a INT NOT NULL DEFAULT 0, ADD COLUMN b INT NOT NULL;",
+            "TRUNCATE notification;",
+        ]:
+            with self.subTest(sql=sql):
+                self.assertNotEqual(check_migrations.problems(sql), [])
+
+
+class ChangeTest(unittest.TestCase):
+    """Runs check() against a throwaway git repository."""
+
+    def run_check(self, before, after):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org", "-c", "commit.gpgsign=false",
+                     *args], cwd=root, text=True).strip()
+
+            def write(files):
+                for name, sql in files.items():
+                    path = root / MIGRATIONS / name
+                    if sql is None:
+                        path.unlink()
+                    else:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(sql)
+                (root / "README").write_text(str(files))  # every commit changes something
+                git("add", "-A")
+                git("commit", "-qm", "change")
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            base = write(before)
+            head = write(after)
+            out = io.StringIO()
+            cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                with contextlib.redirect_stdout(out):
+                    errors = check_migrations.check({"EVENT_NAME": "pull_request", "BASE_SHA": base, "HEAD_SHA": head})
+            finally:
+                os.chdir(cwd)
+            return errors, out.getvalue()
+
+    def test_new_safe_migration_passes(self):
+        errors, out = self.run_check({"V1__a.sql": "CREATE TABLE a (id INT);"},
+                                     {"V2__b.sql": "ALTER TABLE a ADD COLUMN note TEXT;"})
+        self.assertEqual(errors, 0, out)
+
+    def test_new_unsafe_migration_fails(self):
+        errors, out = self.run_check({"V1__a.sql": "CREATE TABLE a (id INT, note TEXT);"},
+                                     {"V2__b.sql": "ALTER TABLE a DROP COLUMN note;"})
+        self.assertEqual(errors, 1)
+        self.assertIn("Unsafe migration", out)
+
+    def test_declared_contract_only_warns(self):
+        errors, out = self.run_check(
+            {"V1__a.sql": "CREATE TABLE a (id INT, note TEXT);"},
+            {"V2__b.sql": "-- migration-safety: contract note unused since release 41\nALTER TABLE a DROP COLUMN note;"})
+        self.assertEqual(errors, 0, out)
+        self.assertIn("Contract migration", out)
+
+    def test_contract_marker_needs_a_reason(self):
+        errors, _ = self.run_check({"V1__a.sql": "CREATE TABLE a (id INT, note TEXT);"},
+                                   {"V2__b.sql": "-- migration-safety: contract\nALTER TABLE a DROP COLUMN note;"})
+        self.assertEqual(errors, 1)
+
+    def test_editing_an_existing_migration_fails(self):
+        errors, out = self.run_check({"V1__a.sql": "CREATE TABLE a (id INT);"},
+                                     {"V1__a.sql": "CREATE TABLE a (id BIGINT);"})
+        self.assertEqual(errors, 1)
+        self.assertIn("Migration changed", out)
+
+    def test_deleting_an_existing_migration_fails(self):
+        errors, _ = self.run_check({"V1__a.sql": "CREATE TABLE a (id INT);"}, {"V1__a.sql": None})
+        self.assertEqual(errors, 1)
+
+    def test_no_range_checks_nothing(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(check_migrations.check({"EVENT_NAME": "workflow_dispatch"}), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
