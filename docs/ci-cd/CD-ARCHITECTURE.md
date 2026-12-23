@@ -124,13 +124,16 @@ read and run on its own.
          - **First release of a new environment:** Terraform created the service with 0 tasks and a
            placeholder image, so this deployment scales it from 0 to `DesiredCount`. If it fails, rollback
            sets the service back to 0 tasks (the placeholder revision can never start, so it is not
-           redeployed). A service with 0 tasks never counts as "already live" on a retry, and a release
+           redeployed) and waits until ECS reports 0 running and 0 pending tasks; tasks that don't stop
+           within the recovery time make the rollback "incomplete", with the manual step. A service with 0 tasks never counts as "already live" on a retry, and a release
            that ends with 0 tasks fails.
       5. The script follows that one *service deployment* (`describe-service-deployments`) until production
          traffic is on green. Blue's tasks keep running.
       - **Retry** (after a cancelled or failed attempt): if an attempt of **this** release is still
         deploying, the re-run follows that deployment to the end instead of starting another, in manual
-        runs (production) too. Automatic runs also skip a service that already runs this image. (A manual
+        runs (production) too. Only such an unfinished deployment is the run's own: one that had already
+        finished when the run started (this commit was released earlier) is reported "already live" and
+        never rolled back by it. Automatic runs also skip a service that already runs this image. (A manual
         run of a commit that is already live and finished deploys it again: that is how a Terraform
         task-definition change is rolled out.) A release is
         never reported done (and staging never writes its receipt) while ECS could still roll it back.
@@ -163,7 +166,13 @@ read and run on its own.
       minutes) fires, ECS moves traffic back to blue by itself. The script waits until both deployments are
       `SUCCESSFUL`; only then are the blue tasks stopped.
    5. **Running images.** After both bakes, each service must run exactly the verified digest before the
-      release counts (and before staging records it for production).
+      release counts (and before staging records it for production). The script checks the real tasks,
+      not only the service's settings (up to 2 minutes): running count = desired and 0 pending;
+      `list-tasks` + `describe-tasks`: each task is RUNNING on the verified task definition and its
+      container reports the verified `imageDigest`; `elbv2 describe-target-health`: each task's IP is a
+      **healthy** target of the service's target group. Otherwise the run fails and rolls back. Deploy role:
+      `ecs:DescribeTasks` on `task/<cluster>/*`, `ecs:ListTasks` with the `ecs:cluster` condition, and
+      `elasticloadbalancing:DescribeTargetHealth` (no resource scope exists for it; read-only).
    - Backend goes first, so a new frontend never calls an older API.
    - Failures: ECS rolled back, `ROLLBACK_FAILED`, no traffic shift within `DEPLOY_ROLLOUT_TIMEOUT` (900 s),
      the bake not ending within bake time + that timeout, 3 consecutive AWS errors, a failed release check or
@@ -189,17 +198,19 @@ itself with a comment line, which reviewers see in the diff and which turns the 
 
 The same job checks **locks**: a correct migration can still freeze the previous version, which serves all
 traffic while the new backend migrates at startup. An added migration that touches a table it did not
-create must start with `SET LOCAL lock_timeout = '5s'` (Flyway runs each migration in one transaction, so
+create must start with `SET LOCAL lock_timeout = '5s'`, a value above 0 and at most 10s (Flyway runs each migration in one transaction, so
 `LOCAL` ends with it; a plain `SET` would stay on the application's pooled connection). Without it, a DDL
 statement queued behind a long query makes every later query on that table queue behind it. A lock
 timeout fails the migration instead: the new tasks don't start, ECS rolls back, and the release is retried
 later. The job also refuses FOREIGN KEY / CHECK constraints without `NOT VALID` (validate in a later
 migration), a new column whose default is computed per row (`gen_random_uuid()`, `random()`,
 `clock_timestamp()`, `nextval`, SERIAL, `GENERATED … STORED`), and `VACUUM FULL`, `CLUSTER`, non-concurrent
-`REINDEX`. A `CREATE INDEX` without `CONCURRENTLY` on an existing table only warns. A deliberate exception:
+`REINDEX`. `DROP INDEX` / `ALTER INDEX` (not concurrent), `LOCK TABLE` and `REFRESH MATERIALIZED VIEW` also
+need the lock timeout. Warnings only: `CREATE INDEX` without `CONCURRENTLY` on an existing table, a
+non-concurrent refresh, a `DO` block (not checked inside), and `UPDATE`/`DELETE` without `WHERE`. A deliberate exception:
 `-- migration-safety: lock <why it is acceptable>`.
 
-After both services finished (bake time over) and the release check passed **with the signed-in smoke-test user**, the staging role writes a create-only SSM parameter at /cloudforge/staging/releases/<sha> containing both verified digests and the marker `signed-in`. Superseded runs skip this step, and so does a run without the smoke-test user (its summary says the release cannot be promoted). Receipts written before this rule lack the marker and no longer qualify. Production checks that exact pair before updating ECS, including on rollback. Previously published releases must successfully run through staging once to qualify. Apply the global and both environment Terraform roots before enabling the updated pipeline. Parameter Store consumes one standard parameter per staged commit.
+After both services finished (bake time over), the release check passed **with the signed-in smoke-test user**, and the **full** end-to-end journeys passed (`E2E_SUITE=full`; the read-only `limited` suite or no journeys do not qualify), the staging role writes a create-only SSM parameter at /cloudforge/staging/releases/<sha> containing both verified digests and the marker `signed-in`. Superseded runs skip this step, and so does a run without the smoke-test user or without the full journeys (its summary says the release cannot be promoted). So on a new staging, the first release (before the E2E accounts exist) is not promotable: create the accounts, set `E2E_SUITE=full`, then deploy again. Receipts written before this rule lack the marker and no longer qualify. Production checks that exact pair before updating ECS, including on rollback. Previously published releases must successfully run through staging once to qualify. Apply the global and both environment Terraform roots before enabling the updated pipeline. Parameter Store consumes one standard parameter per staged commit.
 
 The job summary lists every service with its deployed SHA and digest.
 
@@ -265,7 +276,8 @@ ECR automatically expires only untagged images. Tagged releases remain available
      that release cannot be promoted. **Required for production.**
    - End-to-end journeys (optional; see [e2e/README.md](../../e2e/README.md) to create the accounts first):
      variables `E2E_SUITE` = `full`, `E2E_ENGINEER_EMAIL`, `E2E_MANAGER_EMAIL`; secrets
-     `E2E_ENGINEER_PASSWORD`, `E2E_MANAGER_PASSWORD`. Without `E2E_SUITE` the deploy skips them.
+     `E2E_ENGINEER_PASSWORD`, `E2E_MANAGER_PASSWORD`. Without `E2E_SUITE` the deploy skips them, but then
+     records no receipt: only a staging release that passed the **full** journeys can be promoted.
    - Deployment branches: **Selected branches → `main`**. This also protects publishing, which uses this
      environment.
 2. **Environment `production`:** the same variables from `infra/envs/production`, with `E2E_SUITE` =
@@ -303,6 +315,8 @@ real blue/green deployment:
   (the two services and their `service-deployment/<cluster>/<service>/*` ARNs, as AWS documents both as
   required), `ecs:DescribeServiceRevisions` (the services and their `service-revision/<cluster>/<service>/*`
   ARNs), and `cloudwatch:DescribeAlarms` scoped to the two deployment alarms.
+- The deploy role can call `ecs:ListTasks`, `ecs:DescribeTasks` and `elasticloadbalancing:DescribeTargetHealth`
+  with its scope, and real tasks report `imageDigest` and their IP as expected (only mocked so far).
 - Checked read-only on real staging: a finished service deployment lists one `sourceServiceRevisions`
   entry, and `describe-service-revisions` returns its task definition. Not yet run: the whole retry
   rollback with the deploy role's own permissions.
