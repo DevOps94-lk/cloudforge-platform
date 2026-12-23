@@ -116,6 +116,12 @@ resource "aws_ecs_task_definition" "backend" {
         { name = "CLOUDFORGE_BOOTSTRAP_ADMIN_EMAIL", value = var.bootstrap_admin_email },
         { name = "CLOUDFORGE_BOOTSTRAP_ADMIN_DISPLAY_NAME", value = "Platform Admin" },
       ] : [],
+      # Background jobs for the end-to-end journey: approved namespace requests are "created" by the
+      # simulated provider. AWS accounts and GCP projects stay disabled.
+      var.mock_provisioning_worker ? [
+        { name = "CLOUDFORGE_PROVISIONING_WORKER_ENABLED", value = "true" },
+        { name = "CLOUDFORGE_PROVISIONING_KUBERNETES_MODE", value = "mock" },
+      ] : [],
     )
 
     secrets = concat(

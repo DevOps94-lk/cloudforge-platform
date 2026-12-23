@@ -58,6 +58,26 @@ updates:
     commit-message:
       prefix: "build(frontend)"
 
+  # End-to-end tests (Playwright). A Playwright update also changes the browser the journeys use, so
+  # its PR runs the e2e type check; the journeys themselves run at the next staging deploy.
+  - package-ecosystem: npm
+    directory: /e2e
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 5
+    open-pull-requests-limit: 3
+    # @types/node must follow the Node version the tests run on (22), not the latest Node.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      e2e-minor-and-patch:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: "build(e2e)"
+
   # Base images in the Dockerfiles (tags and digests).
   - package-ecosystem: docker
     directories: [/backend, /frontend]

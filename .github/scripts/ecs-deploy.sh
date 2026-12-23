@@ -19,6 +19,10 @@
 #                 check. The password and the session token never reach a command line or the log.
 #   DEPLOY_IGNORE_ACTIVE_ALARMS  true: start even though a deployment alarm is already in ALARM (ECS
 #                 then ignores the alarms for this deployment). Only for deploying a fix by hand.
+#   E2E_COMMAND   optional: the end-to-end journeys (e2e/, Playwright), run by bash after the release
+#                 check while the previous version is still on standby. It gets APP_URL and
+#                 EXPECTED_REVISION (this commit); a failure or timeout (DEPLOY_E2E_TIMEOUT, seconds,
+#                 default 600) moves traffic back like a failed release check.
 #   DEPLOY_TIME_BUDGET (seconds this script may use, default 3000: the credentials last 3600 and the
 #   steps before this one need some), DEPLOY_RECOVERY_RESERVE (seconds of that budget kept for moving
 #   traffic back, default 900), DEPLOY_ROLLOUT_TIMEOUT (seconds until traffic must be on the new
@@ -35,7 +39,8 @@
 #        The previous revision ("blue") keeps running: the bake time has started.
 #   2. while both bake, through CloudFront like a user: the page and a JavaScript bundle load, both
 #      /version.json and /api/version name this commit (green answered, not blue), an anonymous
-#      /api/users/me gets 401, and the smoke-test user can sign in and read its own profile
+#      /api/users/me gets 401, and the smoke-test user can sign in and read its own profile;
+#      then the end-to-end journeys (E2E_COMMAND), still during the bake
 #   3. wait until ECS ends both deployments (bake time over, blue stopped)
 #   4. confirm both services run exactly the verified digests
 # A retry (cancelled or re-run) follows a deployment an earlier attempt started through to the end
@@ -61,7 +66,9 @@ poll_interval="${DEPLOY_POLL_INTERVAL:-15}"
 url_retry_delay="${DEPLOY_URL_RETRY_DELAY:-10}"
 time_budget="${DEPLOY_TIME_BUDGET:-3000}"
 recovery_reserve="${DEPLOY_RECOVERY_RESERVE:-900}"
-for value in "$rollout_timeout" "$poll_interval" "$url_retry_delay" "$time_budget" "$recovery_reserve"; do
+e2e_command="${E2E_COMMAND:-}"
+e2e_timeout="${DEPLOY_E2E_TIMEOUT:-600}"
+for value in "$rollout_timeout" "$poll_interval" "$url_retry_delay" "$time_budget" "$recovery_reserve" "$e2e_timeout"; do
   [[ "$value" =~ ^[0-9]+$ ]] || { echo "::error::Deployment timings must be whole seconds, got: $value"; exit 1; }
 done
 ignore_alarms="${DEPLOY_IGNORE_ACTIVE_ALARMS:-false}"
@@ -214,6 +221,12 @@ preflight() {
   if ((bake_minutes * 60 + 600 > time_budget - recovery_reserve)); then
     echo "::error title=Bake time too long::A bake time of $bake_minutes minutes does not fit the $((time_budget / 60))-minute budget of the deploy credentials (with $((recovery_reserve / 60)) minutes kept for recovery). Lower deployment_bake_time_minutes in Terraform." >&2
     return 1
+  fi
+
+  # The journeys should end while blue is still on standby; after the bake a failure still moves
+  # traffic back, but by redeploying blue (slower).
+  if [[ -n "$e2e_command" ]] && ((bake_minutes * 60 < e2e_timeout)); then
+    echo "::warning title=Bake shorter than the end-to-end timeout::Bake time ${bake_minutes} min, journeys may take up to $((e2e_timeout / 60)) min: a late failure redeploys the previous version instead of switching back at once."
   fi
 
   # An alarm already in ALARM when a deployment starts is ignored by ECS for that whole deployment.
@@ -404,6 +417,32 @@ check_release() {
   return 1
 }
 
+# run_e2e: the end-to-end journeys against the new version, while the previous one is on standby.
+# Credentials reach them through the environment (never the command line).
+run_e2e() {
+  local limit status=0
+  if [[ -z "$e2e_command" ]]; then
+    echo "| end-to-end | | | ⏭️ not configured (E2E_COMMAND) |" >>"$summary"
+    return 0
+  fi
+  limit=$(forward_limit "$e2e_timeout")
+  echo "Running the end-to-end journeys (at most ${limit}s)"
+  # The journeys only talk to the public URL: they get no AWS credentials.
+  env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
+    APP_URL="$app_url" EXPECTED_REVISION="$tag" \
+    timeout --kill-after=30 "$limit" bash -c "$e2e_command" || status=$?
+  if [[ "$status" -eq 0 ]]; then
+    echo "| end-to-end | $app_url | | ✅ journeys passed |" >>"$summary"
+    return 0
+  fi
+  if [[ "$status" -eq 124 ]]; then
+    echo "::error title=End-to-end tests timed out::The journeys did not finish within ${limit}s." >&2
+  else
+    echo "::error title=End-to-end tests failed::The journeys failed (exit $status); see their output above." >&2
+  fi
+  return 1
+}
+
 # finish_component <component>: wait until ECS ends the deployment (bake time over, blue stopped),
 # whether this attempt or an earlier one started it.
 finish_component() {
@@ -550,6 +589,7 @@ for component in "${components[@]}"; do
   start_component "$component" || fail "$component"
 done
 check_release || fail "release check"
+run_e2e || fail "end-to-end tests"
 for component in "${components[@]}"; do
   finish_component "$component" || fail "$component"
 done

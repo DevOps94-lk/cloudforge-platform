@@ -10,11 +10,13 @@ classifier = Path(__file__).resolve().parents[1] / "classify_changes.py"
 
 class ChangedPathsTest(unittest.TestCase):
     def test_cross_folder_moves(self):
-        for source, destination, event, images, terraform in [
-            ("backend", "docs", "pull_request", '["backend"]', False),
-            ("frontend", "backend", "pull_request", '["backend","frontend"]', False),
-            ("infra", "docs", "pull_request", "[]", True),
-            ("backend", "docs", "push", '["backend","frontend"]', False),
+        for source, destination, event, images, terraform, e2e in [
+            ("backend", "docs", "pull_request", '["backend"]', False, False),
+            ("frontend", "backend", "pull_request", '["backend","frontend"]', False, False),
+            ("infra", "docs", "pull_request", "[]", True, False),
+            ("e2e", "docs", "pull_request", "[]", False, True),
+            (".github/scripts", "docs", "pull_request", '["backend","frontend"]', True, True),
+            ("backend", "docs", "push", '["backend","frontend"]', False, False),
         ]:
             with self.subTest(source=source, destination=destination, event=event), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -22,7 +24,7 @@ class ChangedPathsTest(unittest.TestCase):
                     return subprocess.check_output(["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org",
                                                     "-c", "commit.gpgsign=false", *args], cwd=root, text=True).strip()
                 git("init", "-q")
-                (root / source).mkdir()
+                (root / source).mkdir(parents=True)
                 (root / destination).mkdir()
                 (root / source / "sample").write_text("same content")
                 git("add", ".")
@@ -37,7 +39,8 @@ class ChangedPathsTest(unittest.TestCase):
                     PUSH_AFTER=head, GITHUB_OUTPUT=str(output)))
                 self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()), {
                     "images": images, "backend": str("backend" in images).lower(),
-                    "frontend": str("frontend" in images).lower(), "terraform": str(terraform).lower()})
+                    "frontend": str("frontend" in images).lower(), "terraform": str(terraform).lower(),
+                    "e2e": str(e2e).lower()})
 
 
 if __name__ == "__main__":

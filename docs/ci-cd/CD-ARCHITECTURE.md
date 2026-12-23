@@ -129,15 +129,27 @@ read and run on its own.
       - An anonymous `/api/users/me` gets 401.
       - The **smoke-test user** signs in and `/api/users/me` returns that user, which exercises the backend
         and the database. The password and the session token never reach a command line or the log.
-   3. **Bake.** For `deployment_bake_time_minutes` (Terraform, default 10) ECS keeps blue ready. If the
+   3. **End-to-end journeys, during the bake** (when the environment variable `E2E_SUITE` is set). Playwright
+      ([e2e/](../../e2e/README.md)) drives a real browser and the API through CloudFront, with no AWS
+      credentials, for at most `DEPLOY_E2E_TIMEOUT` (600 s):
+      - `limited` (production): read-only. The smoke-test user signs in on the page, the main screens load,
+        and the API answers for that user (an admin endpoint refuses it).
+      - `full` (staging): the above, plus a whole request: an engineer asks for a Kubernetes namespace, can't
+        approve it, the manager approves it in the UI, the staging-only mock worker provisions it, the audit
+        trail and the engineer's notification show it. Each run creates one small request; nothing touches
+        a real cloud.
+      - A failing or hanging journey counts like a failed release check: traffic goes back to blue. Failure
+        screenshots are uploaded (no traces: they would record the typed passwords).
+   4. **Bake.** For `deployment_bake_time_minutes` (Terraform, default 10) ECS keeps blue ready. If the
       component's 5xx alarm (`<name>-<component>-deployment-5xx`, more than 5 target 5xx per minute for 2
       minutes) fires, ECS moves traffic back to blue by itself. The script waits until both deployments are
       `SUCCESSFUL`; only then are the blue tasks stopped.
-   4. **Running images.** After both bakes, each service must run exactly the verified digest before the
+   5. **Running images.** After both bakes, each service must run exactly the verified digest before the
       release counts (and before staging records it for production).
    - Backend goes first, so a new frontend never calls an older API.
    - Failures: ECS rolled back, `ROLLBACK_FAILED`, no traffic shift within `DEPLOY_ROLLOUT_TIMEOUT` (900 s),
-     the bake not ending within bake time + that timeout, 3 consecutive AWS errors, a failed release check, or an unexpected running image.
+     the bake not ending within bake time + that timeout, 3 consecutive AWS errors, a failed release check or
+     end-to-end journey, or an unexpected running image.
    - **On any failure** every updated service goes back to blue, newest first, and the run fails. Each
      recovery is followed to the end and the service's running revision is checked. See [Recovery](#recovery).
    - **Time budget.** The deploy role's session lasts 60 minutes. The script may use 50 of them
@@ -199,6 +211,7 @@ order, and automatic mode skips any that has become older than what staging runs
 | Green tasks never become healthy | Traffic never leaves blue. ECS stops the deployment (or the script does after the timeout); any service already updated (e.g. backend when frontend fails) goes back to blue and the run is red |
 | 5xx alarm during the bake | ECS moves traffic back to blue by itself. The script puts back the other service too, and the run is red |
 | Release check fails during the bake (wrong version answered, page or bundle broken, test user can't sign in) | The script stops both deployments with `stop-service-deployment --stop-type ROLLBACK`: traffic returns to blue, which is still running |
+| An end-to-end journey fails or hangs during the bake | Same as a failed release check. Download the `e2e-<environment>-<sha>` artifact for the screenshots. If the test itself is wrong (not the release), fix the test; to ship in the meantime, clear `E2E_SUITE` for that environment |
 | Deployment already finished, then something fails | (e.g. the frontend fails after the backend has baked) The finished service is updated back to its recorded task definition — a new blue/green deployment, followed to the end; then the script checks the service really runs that revision |
 | A retry finds a deployment an earlier attempt started | Followed to the end. If ECS rolls it back, the run is red. If it had already finished and something else fails, the run cannot know its previous revision: it says so, and the service must be restored by hand |
 | A deployment alarm is already firing | Preflight refuses, nothing changes. Fix the cause; to ship the fix itself, run Deploy manually with `ignore_active_alarms` (no alarm rollback for that one deployment) |
@@ -220,9 +233,13 @@ ECR automatically expires only untagged images. Tagged releases remain available
    - Secret (an environment **secret**, not a variable): `SMOKE_TEST_PASSWORD`: that user's password.
      Optional for staging, but a staging run without it skips the signed-in check and so records no receipt:
      that release cannot be promoted. **Required for production.**
+   - End-to-end journeys (optional; see [e2e/README.md](../../e2e/README.md) to create the accounts first):
+     variables `E2E_SUITE` = `full`, `E2E_ENGINEER_EMAIL`, `E2E_MANAGER_EMAIL`; secrets
+     `E2E_ENGINEER_PASSWORD`, `E2E_MANAGER_PASSWORD`. Without `E2E_SUITE` the deploy skips them.
    - Deployment branches: **Selected branches → `main`**. This also protects publishing, which uses this
      environment.
-2. **Environment `production`:** the same variables from `infra/envs/production`, plus:
+2. **Environment `production`:** the same variables from `infra/envs/production` (with `E2E_SUITE` =
+   `limited`: it needs only the smoke-test user), plus:
    - **Required reviewers:** yourself. Keep "prevent self-review" off while you work alone.
    - Deployment branches: **`main`** only.
 3. **Settings → Secrets and variables → Actions → Variables (repository):**
@@ -236,7 +253,7 @@ ECR automatically expires only untagged images. Tagged releases remain available
 random password. The release check only signs in and reads its own profile. Rotate the password like any
 other secret.
 
-Apart from `SMOKE_TEST_PASSWORD`, none of these are secrets: role ARNs, URLs and account IDs aren't credentials. No AWS secret is stored in GitHub at all.
+Apart from `SMOKE_TEST_PASSWORD` and the E2E passwords, none of these are secrets: role ARNs, URLs and account IDs aren't credentials. No AWS secret is stored in GitHub at all.
 
 ## Not yet proven
 
@@ -258,4 +275,6 @@ real blue/green deployment:
 - `terraform plan` right after a deployment shows no drift on the services' `load_balancer` blocks or on the
   listener rules (rule actions are ignored on purpose, because ECS changes the weights).
 - The 5xx alarm rolls a deployment back (try once on staging with a deliberately broken release).
+- The end-to-end journeys pass against real staging (the page selectors and the mock provisioning worker,
+  which arrives with the first deploy after `terraform apply`), and a failing journey rolls back.
 - Migrating an existing rolling service in place. Staging is rebuilt from scratch, so this is not needed now.

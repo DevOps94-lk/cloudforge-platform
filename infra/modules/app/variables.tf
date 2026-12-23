@@ -136,6 +136,12 @@ variable "bootstrap_admin_email" {
   default     = null
 }
 
+variable "mock_provisioning_worker" {
+  description = "Run the provisioning worker with the simulated (MOCK) Kubernetes namespace provider, which never touches a cloud. For staging's end-to-end journey only; production keeps the worker off."
+  type        = bool
+  default     = false
+}
+
 variable "jwt_secret_version" {
   description = "Increase to generate a new JWT signing key (signs everyone out)."
   type        = number

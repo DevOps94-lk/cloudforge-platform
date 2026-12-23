@@ -60,6 +60,7 @@ jobs:
       # JSON list of the container images to build, e.g. ["backend","frontend"] or [].
       images: ${{ steps.filter.outputs.images }}
       terraform: ${{ steps.filter.outputs.terraform }}
+      e2e: ${{ steps.filter.outputs.e2e }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -243,6 +244,41 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # The journeys themselves run against a live environment during each deploy (deploy.yml); here they
+  # only have to compile and be found, so a broken test can't first show up as a failed release.
+  e2e:
+    name: End-to-end tests / Type check
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: e2e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: e2e/.nvmrc
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+
+      - name: Install dependencies (npm ci)
+        run: npm ci --no-audit --no-fund --ignore-scripts
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: List the full and limited suites
+        run: |
+          E2E_SUITE=full npm run list
+          E2E_SUITE=limited npm run list
+
   images:
     name: Image
     needs: changes
@@ -282,7 +318,7 @@ jobs:
   ci-required:
     name: ci-required
     if: ${{ always() }}
-    needs: [changes, migrations, backend, frontend, images, terraform, security, workflows]
+    needs: [changes, migrations, backend, frontend, e2e, images, terraform, security, workflows]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -294,6 +330,7 @@ jobs:
           FRONTEND_EXPECTED: ${{ needs.changes.outputs.frontend }}
           IMAGES_EXPECTED: ${{ needs.changes.outputs.images }}
           TERRAFORM_EXPECTED: ${{ needs.changes.outputs.terraform }}
+          E2E_EXPECTED: ${{ needs.changes.outputs.e2e }}
         run: |
           # A job may be "skipped" only when skipping it was the intended outcome. Anything else that
           # is not "success" (failure, cancelled, or an unexpected skip) fails this check.
@@ -303,6 +340,7 @@ jobs:
               frontend) [[ "$FRONTEND_EXPECTED" != "true" ]] ;;
               images)   [[ "$IMAGES_EXPECTED" == "[]" ]] ;;
               terraform) [[ "$TERRAFORM_EXPECTED" != "true" ]] ;;
+              e2e)      [[ "$E2E_EXPECTED" != "true" ]] ;;
               *)        return 1 ;;
             esac
           }

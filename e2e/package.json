@@ -1,0 +1,20 @@
+{
+  "name": "cloudforge-e2e",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Browser and API journeys run against a deployed CloudForge environment during the blue/green bake",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "list": "playwright test --list",
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@types/node": "22.20.8",
+    "typescript": "6.0.3"
+  }
+}

@@ -96,6 +96,24 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # End-to-end journeys (e2e/), run by ecs-deploy.sh while the new version bakes. The environment
+      # variable E2E_SUITE turns them on: "full" (staging: write journeys with the E2E accounts) or
+      # "limited" (production: read-only, smoke-test user). Installed before any AWS credentials exist.
+      - name: Set up Node for the end-to-end tests
+        if: vars.E2E_SUITE != ''
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: e2e/.nvmrc
+          # No dependency cache in a deploy job: a poisoned cache would run in the release.
+          package-manager-cache: false
+
+      - name: Install the end-to-end tests
+        if: vars.E2E_SUITE != ''
+        working-directory: e2e
+        run: |
+          npm ci --ignore-scripts
+          npx --no-install playwright install --with-deps chromium
+
       - name: AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
@@ -136,11 +154,29 @@ jobs:
           # for production). The password is an environment secret; the script never logs it.
           SMOKE_TEST_EMAIL: ${{ vars.SMOKE_TEST_EMAIL }}
           SMOKE_TEST_PASSWORD: ${{ secrets.SMOKE_TEST_PASSWORD }}
+          # End-to-end journeys (empty E2E_SUITE: not run). Run without AWS credentials; a failure
+          # moves traffic back like any other release check.
+          E2E_COMMAND: ${{ vars.E2E_SUITE != '' && 'cd e2e && npx --no-install playwright test' || '' }}
+          E2E_SUITE: ${{ vars.E2E_SUITE }}
+          E2E_ENGINEER_EMAIL: ${{ vars.E2E_ENGINEER_EMAIL }}
+          E2E_ENGINEER_PASSWORD: ${{ secrets.E2E_ENGINEER_PASSWORD }}
+          E2E_MANAGER_EMAIL: ${{ vars.E2E_MANAGER_EMAIL }}
+          E2E_MANAGER_PASSWORD: ${{ secrets.E2E_MANAGER_PASSWORD }}
           # Only a manual run can set it; CI's automatic deployments always respect firing alarms.
           DEPLOY_IGNORE_ACTIVE_ALARMS: ${{ inputs.ignore_active_alarms == true && 'true' || 'false' }}
         # Blue/green: traffic moves to the new version, the release check runs, then the bake time
         # (Terraform: deployment_bake_time_minutes) must pass before the deployment counts as done.
         run: .github/scripts/ecs-deploy.sh "$ENVIRONMENT" "$IMAGE_TAG"
+
+      # Screenshots of failed journeys (no traces: they would record the passwords typed).
+      - name: Upload end-to-end failure screenshots
+        if: failure() && vars.E2E_SUITE != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-${{ inputs.environment }}-${{ inputs.image_tag }}
+          path: e2e/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
 
       # Only a release checked with the signed-in smoke-test user qualifies for production.
       - name: Record the image pair that passed staging
