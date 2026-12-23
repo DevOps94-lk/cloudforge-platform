@@ -187,6 +187,18 @@ migration. A deliberate contract step (in a release after the one that stopped u
 itself with a comment line, which reviewers see in the diff and which turns the error into a warning:
 `-- migration-safety: contract <why the previous version no longer needs it>`.
 
+The same job checks **locks**: a correct migration can still freeze the previous version, which serves all
+traffic while the new backend migrates at startup. An added migration that touches a table it did not
+create must start with `SET LOCAL lock_timeout = '5s'` (Flyway runs each migration in one transaction, so
+`LOCAL` ends with it; a plain `SET` would stay on the application's pooled connection). Without it, a DDL
+statement queued behind a long query makes every later query on that table queue behind it. A lock
+timeout fails the migration instead: the new tasks don't start, ECS rolls back, and the release is retried
+later. The job also refuses FOREIGN KEY / CHECK constraints without `NOT VALID` (validate in a later
+migration), a new column whose default is computed per row (`gen_random_uuid()`, `random()`,
+`clock_timestamp()`, `nextval`, SERIAL, `GENERATED … STORED`), and `VACUUM FULL`, `CLUSTER`, non-concurrent
+`REINDEX`. A `CREATE INDEX` without `CONCURRENTLY` on an existing table only warns. A deliberate exception:
+`-- migration-safety: lock <why it is acceptable>`.
+
 After both services finished (bake time over) and the release check passed **with the signed-in smoke-test user**, the staging role writes a create-only SSM parameter at /cloudforge/staging/releases/<sha> containing both verified digests and the marker `signed-in`. Superseded runs skip this step, and so does a run without the smoke-test user (its summary says the release cannot be promoted). Receipts written before this rule lack the marker and no longer qualify. Production checks that exact pair before updating ECS, including on rollback. Previously published releases must successfully run through staging once to qualify. Apply the global and both environment Terraform roots before enabling the updated pipeline. Parameter Store consumes one standard parameter per staged commit.
 
 The job summary lists every service with its deployed SHA and digest.

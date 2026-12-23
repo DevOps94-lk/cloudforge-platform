@@ -47,6 +47,49 @@ class RulesTest(unittest.TestCase):
                 self.assertNotEqual(check_migrations.problems(sql), [])
 
 
+class LockRulesTest(unittest.TestCase):
+    def errors(self, sql):
+        return check_migrations.lock_problems(sql)[0]
+
+    def test_safe_lock_handling_passes(self):
+        for sql in [
+            "CREATE TABLE b (id INT); CREATE INDEX ix_b ON b (id); ALTER TABLE b ADD COLUMN n INT NOT NULL DEFAULT 0;",
+            "SET LOCAL lock_timeout = '5s'; ALTER TABLE app_user ADD COLUMN nickname VARCHAR(80);",
+            "SET LOCAL lock_timeout TO '5s'; ALTER TABLE app_user ADD COLUMN seen TIMESTAMPTZ NOT NULL DEFAULT now();",
+            "SET LOCAL lock_timeout = '5s'; ALTER TABLE a ADD CONSTRAINT fk_a FOREIGN KEY (b) REFERENCES b (id) NOT VALID;",
+            "SET LOCAL lock_timeout = '5s'; ALTER TABLE a VALIDATE CONSTRAINT fk_a;",
+            "CREATE INDEX CONCURRENTLY ix_a ON a (b);",
+            "INSERT INTO setting (k, v) VALUES ('alter table x', 'y');",
+            'CREATE TABLE "public"."c" (id INT); ALTER TABLE public.c ADD COLUMN d UUID DEFAULT gen_random_uuid();',
+        ]:
+            with self.subTest(sql=sql):
+                self.assertEqual(self.errors(sql), [])
+
+    def test_blocking_changes_are_found(self):
+        for sql in [
+            "ALTER TABLE app_user ADD COLUMN nickname VARCHAR(80);",
+            "ALTER TABLE app_user ADD COLUMN x INT; SET LOCAL lock_timeout = '5s';",
+            "SET lock_timeout = '5s'; ALTER TABLE app_user ADD COLUMN nickname VARCHAR(80);",
+            "CREATE INDEX ix_a ON a (b);",
+            "CREATE TRIGGER t AFTER INSERT ON audit_event FOR EACH ROW EXECUTE FUNCTION f();",
+            "SET LOCAL lock_timeout = '5s'; ALTER TABLE a ADD CONSTRAINT fk_a FOREIGN KEY (b) REFERENCES b (id);",
+            "SET LOCAL lock_timeout = '5s'; ALTER TABLE a ADD CONSTRAINT ck_a CHECK (b > 0);",
+            "SET LOCAL lock_timeout = '5s'; ALTER TABLE a ADD COLUMN id2 UUID DEFAULT gen_random_uuid();",
+            "SET LOCAL lock_timeout = '5s'; ALTER TABLE a ADD COLUMN n BIGSERIAL;",
+            "SET LOCAL lock_timeout = '5s'; ALTER TABLE a ADD COLUMN t NUMERIC GENERATED ALWAYS AS (b * 2) STORED;",
+            "VACUUM FULL a;",
+            "CLUSTER a USING ix_a;",
+            "REINDEX TABLE a;",
+        ]:
+            with self.subTest(sql=sql):
+                self.assertNotEqual(self.errors(sql), [])
+
+    def test_index_on_an_existing_table_warns(self):
+        errors, warnings = check_migrations.lock_problems("SET LOCAL lock_timeout = '5s'; CREATE INDEX ix_a ON a (b);")
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1)
+
+
 class ChangeTest(unittest.TestCase):
     """Runs check() against a throwaway git repository."""
 
@@ -87,25 +130,38 @@ class ChangeTest(unittest.TestCase):
 
     def test_new_safe_migration_passes(self):
         errors, out = self.run_check({"V1__a.sql": "CREATE TABLE a (id INT);"},
-                                     {"V2__b.sql": "ALTER TABLE a ADD COLUMN note TEXT;"})
+                                     {"V2__b.sql": "SET LOCAL lock_timeout = '5s';\nALTER TABLE a ADD COLUMN note TEXT;"})
         self.assertEqual(errors, 0, out)
+
+    def test_missing_lock_timeout_fails(self):
+        errors, out = self.run_check({"V1__a.sql": "CREATE TABLE a (id INT);"},
+                                     {"V2__b.sql": "ALTER TABLE a ADD COLUMN note TEXT;"})
+        self.assertEqual(errors, 1)
+        self.assertIn("Migration blocks the running version", out)
+
+    def test_declared_lock_exception_only_warns(self):
+        errors, out = self.run_check(
+            {"V1__a.sql": "CREATE TABLE a (id INT);"},
+            {"V2__b.sql": "-- migration-safety: lock table a has under 100 rows\nREINDEX TABLE a;"})
+        self.assertEqual(errors, 0, out)
+        self.assertIn("table a has under 100 rows", out)
 
     def test_new_unsafe_migration_fails(self):
         errors, out = self.run_check({"V1__a.sql": "CREATE TABLE a (id INT, note TEXT);"},
-                                     {"V2__b.sql": "ALTER TABLE a DROP COLUMN note;"})
+                                     {"V2__b.sql": "SET LOCAL lock_timeout = '5s';\nALTER TABLE a DROP COLUMN note;"})
         self.assertEqual(errors, 1)
         self.assertIn("Unsafe migration", out)
 
     def test_declared_contract_only_warns(self):
         errors, out = self.run_check(
             {"V1__a.sql": "CREATE TABLE a (id INT, note TEXT);"},
-            {"V2__b.sql": "-- migration-safety: contract note unused since release 41\nALTER TABLE a DROP COLUMN note;"})
+            {"V2__b.sql": "-- migration-safety: contract note unused since release 41\nSET LOCAL lock_timeout = '5s';\nALTER TABLE a DROP COLUMN note;"})
         self.assertEqual(errors, 0, out)
         self.assertIn("Contract migration", out)
 
     def test_contract_marker_needs_a_reason(self):
         errors, _ = self.run_check({"V1__a.sql": "CREATE TABLE a (id INT, note TEXT);"},
-                                   {"V2__b.sql": "-- migration-safety: contract\nALTER TABLE a DROP COLUMN note;"})
+                                   {"V2__b.sql": "-- migration-safety: contract\nSET LOCAL lock_timeout = '5s';\nALTER TABLE a DROP COLUMN note;"})
         self.assertEqual(errors, 1)
 
     def test_editing_an_existing_migration_fails(self):
