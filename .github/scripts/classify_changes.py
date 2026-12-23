@@ -9,6 +9,7 @@ def classify(env):
     components = ["backend", "frontend"]
     selected = components
     terraform = True
+    e2e = True
     revision = None
     if event == "pull_request":
         revision = f"{env['BASE_SHA']}...{env['HEAD_SHA']}"
@@ -25,6 +26,7 @@ def classify(env):
         shared_paths = (b".github/workflows/", b".github/scripts/", b".github/actions/")
         shared = any(path.startswith(shared_paths) for path in paths)
         terraform = shared or any(p.startswith(b"infra/") for p in paths)
+        e2e = shared or any(p.startswith(b"e2e/") for p in paths)
         selected = [
             component for component in components
             if shared or any(path.startswith(component.encode() + b"/") for path in paths)
@@ -36,6 +38,7 @@ def classify(env):
         "frontend": "frontend" in selected,
         "images": selected,
         "terraform": terraform,
+        "e2e": e2e,
     }
 
 

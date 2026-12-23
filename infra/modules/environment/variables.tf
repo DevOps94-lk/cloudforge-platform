@@ -78,6 +78,12 @@ variable "bootstrap_admin_email" {
   default = null
 }
 
+variable "mock_provisioning_worker" {
+  description = "Provisioning worker with the simulated Kubernetes provider (staging end-to-end journey)."
+  type        = bool
+  default     = false
+}
+
 variable "log_retention_days" {
   type    = number
   default = 30

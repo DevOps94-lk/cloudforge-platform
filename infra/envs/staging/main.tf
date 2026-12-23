@@ -76,6 +76,8 @@ module "environment" {
   acm_certificate_arn = var.acm_certificate_arn
 
   bootstrap_admin_email = var.bootstrap_admin_email
-  log_retention_days    = 14
-  deletion_protection   = false
+  # The end-to-end journey (e2e/) approves a namespace request and waits for its provisioning job.
+  mock_provisioning_worker = true
+  log_retention_days       = 14
+  deletion_protection      = false
 }

@@ -602,6 +602,28 @@ expect_file "$GITHUB_OUTPUT" "signed_in=true"
 done_test
 
 new_state; ecs_world
+# shellcheck disable=SC2016 # the command text is expanded later, inside the deploy script
+deploy "end-to-end: the journeys run during the bake with this commit and the public URL" 0 \
+  AWS_SESSION_TOKEN=secret-session \
+  E2E_COMMAND='[[ "$EXPECTED_REVISION" == '"$SHA"' && "$APP_URL" == https://app.example && -z "${AWS_SESSION_TOKEN:-}" ]] && echo journeys-ran'
+expect_output "journeys-ran"
+expect_file "$GITHUB_STEP_SUMMARY" "journeys passed"
+done_test
+
+new_state; ecs_world
+deploy "end-to-end: a failing journey moves both services back" nonzero E2E_COMMAND='exit 3'
+expect_output "End-to-end tests failed"
+expect_output "↩️ backend is back on $TD1-backend:1"
+expect_output "↩️ frontend is back on $TD1-frontend:1"
+done_test
+
+new_state; ecs_world
+deploy "end-to-end: journeys that hang are stopped and rolled back" nonzero E2E_COMMAND='sleep 30' DEPLOY_E2E_TIMEOUT=1
+expect_output "End-to-end tests timed out"
+expect_output "↩️ backend is back on $TD1-backend:1"
+done_test
+
+new_state; ecs_world
 deploy "release check: without a smoke-test user the release does not qualify for production" 0
 expect_output "release check 1: passed"
 expect_file "$GITHUB_STEP_SUMMARY" "cannot be promoted"

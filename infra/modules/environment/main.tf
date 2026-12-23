@@ -110,6 +110,7 @@ module "app" {
   acm_certificate_arn = var.acm_certificate_arn
 
   bootstrap_admin_email       = var.bootstrap_admin_email
+  mock_provisioning_worker    = var.mock_provisioning_worker
   log_retention_days          = var.log_retention_days
   deletion_protection         = var.deletion_protection
   secret_recovery_window_days = var.deletion_protection ? 30 : 0

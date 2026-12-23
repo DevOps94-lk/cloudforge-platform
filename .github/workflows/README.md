@@ -9,6 +9,7 @@ An index for maintainers. The design and the reasons behind it are in
 | [`ci.yml`](ci.yml) | PR to `main`, push to `main`, manual | Entry point: change detection, calls the `_*.yml` checks below, the `ci-required` gate; on `main` also `publish` and `deploy-staging` | **Yes** (`ci-required`) |
 | `backend` job in [`ci.yml`](ci.yml) | Selected by change detection | `./mvnw verify`: unit + integration tests, jar | through `ci-required` |
 | `frontend` job in [`ci.yml`](ci.yml) | Selected by change detection | Typecheck, lint, tests, production build | through `ci-required` |
+| `e2e` job in [`ci.yml`](ci.yml) | Changes in `e2e/` or `.github/` | Type check of the Playwright journeys and listing of both suites (they run against an environment only in `deploy.yml`) | through `ci-required` |
 | [`_images.yml`](_images.yml) | Called by `ci.yml` | Docker build, SBOM, Trivy image scan, smoke test, per component | through `ci-required` |
 | [`_security.yml`](_security.yml) | Called by `ci.yml` | Gitleaks, Dependency review, Trivy repo scan | through `ci-required` |
 | [`_workflow-lint.yml`](_workflow-lint.yml) | Called by `ci.yml` | actionlint, shellcheck, zizmor, script tests (`.github/scripts/tests/run-tests.sh`) | through `ci-required` |
@@ -64,7 +65,7 @@ Logic longer than a few lines lives here, so it can run locally and is checked b
 | `smoke-test-backend-image.sh`, `smoke-test-frontend-image.sh` | `_images.yml` | Run the image hardened (read-only, non-root, no capabilities) and check it answers |
 | `ecr-push-images.sh` | `_publish.yml` | Push the tested image tars to ECR and check the pushed manifest is the tested image; recover unsigned tags only when independently pushing the tested tar reproduces the exact digest |
 | `verify-image-provenance.sh` | `_publish.yml`, `deploy.yml` | Resolve both tags to digests once, `gh attestation verify` them (signer `_publish.yml`, `main`, exact commit); output the digests |
-| `ecs-deploy.sh` | `deploy.yml` | Register task definitions pinned by digest, start ECS blue/green deployments (backend then frontend), check through CloudFront during the bake that this commit answered and works (page, bundle, versions, test-user sign-in), wait for both to finish, confirm the running digests, roll updated services back to blue on failure |
+| `ecs-deploy.sh` | `deploy.yml` | Register task definitions pinned by digest, start ECS blue/green deployments (backend then frontend), check through CloudFront during the bake that this commit answered and works (page, bundle, versions, test-user sign-in), run the end-to-end journeys (`E2E_COMMAND`, without AWS credentials), wait for both to finish, confirm the running digests, roll updated services back to blue on failure |
 | `staging-receipt.sh` | `deploy.yml` | Staging records the verified image pair after a release check with the signed-in user (create-only SSM parameter); production refuses any other pair |
 | `release-summary.sh` | `deploy.yml` (production) | Before the approval: the commit, its successful staging deployment, and forward/re-run/rollback compared with production (GitHub API and git only) |
 | `check_migrations.py` | `ci.yml` (`Backend / Migration safety`) | Refuses new Flyway migrations that would break the previous backend version during the bake or after a rollback, and edits to existing migrations |
