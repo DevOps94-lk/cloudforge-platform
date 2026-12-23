@@ -193,6 +193,8 @@ case "$1 $2" in
   "ecs update-service")
     svc=$(arg --service "$@"); td=$(arg --task-definition "$@"); count=$(arg --desired-count "$@")
     if [[ -n "$count" ]]; then echo "$count" >"$S/ecs/$svc/desired"; echo "$svc $count" >>"$S/scales"; fi
+    # drain-on-stop (N): scaling to 0 leaves one task stopping for N more describes.
+    if [[ "$count" == 0 && -f "$S/ecs/$svc/drain-on-stop" ]]; then mv "$S/ecs/$svc/drain-on-stop" "$S/ecs/$svc/drain"; fi
     # Only the task count changed: no new deployment.
     if [[ -z "$td" ]]; then echo "$svc"; exit 0; fi
     echo "$svc $td" >>"$S/updates"
@@ -970,7 +972,7 @@ expect_no_call "update-service --cluster cloudforge-staging --service backend --
 done_test
 
 new_state; first_release_world
-echo rollback >"$MOCK_STATE/ecs/frontend/behaviour"; echo 2 >"$MOCK_STATE/ecs/backend/drain"
+echo rollback >"$MOCK_STATE/ecs/frontend/behaviour"; echo 2 >"$MOCK_STATE/ecs/backend/drain-on-stop"
 deploy "first release: the rollback waits until the tasks have really stopped" nonzero
 expect_output "backend: stopping the first release (1 running, 0 pending)"
 expect_output "↩️ backend is back to 0 tasks"
