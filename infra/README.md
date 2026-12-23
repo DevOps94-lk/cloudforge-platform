@@ -27,7 +27,7 @@ Browser ─HTTPS─► CloudFront + WAF ─VPC origin─► internal ALB ─┬�
 - **No long-lived credentials anywhere.**
   - GitHub Actions deploys through OIDC, trusted only for this repository *and* the matching GitHub environment.
   - The backend uses its ECS task role.
-- **Secrets never enter Terraform state.** The database password, JWT key and first-admin password are ephemeral values, written through write-only attributes into Secrets Manager. ECS injects them at start-up.
+- **Secrets never enter Terraform state.** The database password, JWT key, first-admin and smoke-test-user passwords are ephemeral values, written through write-only attributes into Secrets Manager. ECS injects them at start-up.
 - **Only CloudFront is public.**
   - The load balancer is internal, in the private subnets, reached through a CloudFront VPC origin.
   - The database has no internet route.
@@ -68,7 +68,7 @@ Shared once per account: state KMS key ~$1. No NAT gateway, no VPC endpoints.
 
 - **Terraform** ≥ 1.11 (write-only attributes). Check with `terraform version`.
 - **AWS CLI v2**, signed in to the target account with an administrator profile. Use `aws sso login` or `aws configure`; never commit keys.
-- **Docker**, for the first image push.
+- **Node.js 22**, for the end-to-end fixtures of staging (`e2e/setup-staging.mjs`).
 
 ## First-time setup, step by step
 
@@ -93,45 +93,37 @@ terraform output repository_urls
 cd ..
 ```
 
-**3. First images.** An environment's first apply needs images that already exist in ECR. Push the current `main` commit once:
-```bash
-ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
-REGION=ap-south-1
-REGISTRY=$ACCOUNT.dkr.ecr.$REGION.amazonaws.com
-TAG=$(git rev-parse HEAD)
+**Terraform never chooses the application version.** It creates each service with **0 tasks** and a
+placeholder image (`not-deployed-by-terraform`, which doesn't exist), and records the wanted task count in
+the service tag `DesiredCount`. The Deploy workflow starts the first release like every other one: images
+published by CI with provenance, the release check, the journeys, and for production the staging receipt
+and approval. No image is ever pushed by hand.
 
-aws ecr get-login-password --region $REGION | docker login --username AWS --password-stdin $REGISTRY
-docker build -t $REGISTRY/cloudforge-backend:$TAG  ../backend
-docker build -t $REGISTRY/cloudforge-frontend:$TAG ../frontend
-docker push $REGISTRY/cloudforge-backend:$TAG
-docker push $REGISTRY/cloudforge-frontend:$TAG
-echo $TAG                                      # use as image_tag in step 4
-```
-From then on CI publishes images (`_publish.yml`: push, then signed build provenance). These hand-pushed
-images have **no provenance**, so the Deploy workflow refuses them: they only exist to let Terraform create the
-services. The first real deployment is the next merge to `main` after `CD_STAGING_ENABLED` is set. Don't push a
-commit by hand that CI will publish later: ECR tags are immutable, and CI then stops with "Unverified existing
-image" until an administrator deletes that tag.
-
-**4. Staging**
+**3. Staging infrastructure** (0 tasks)
 ```bash
 cd envs/staging
 cp backend.hcl.example backend.hcl            # same values as step 2
-cp terraform.tfvars.example terraform.tfvars  # image_tag from step 3, your admin e-mail
+cp terraform.tfvars.example terraform.tfvars  # your admin e-mail and the smoke-test e-mail
 terraform init -backend-config=backend.hcl
 terraform plan -out=tfplan                     # read it
 terraform apply tfplan
 terraform output
 ```
 - **Timing:** the first apply takes about 20–30 minutes. The CloudFront VPC origin and distribution take most of it.
-- **First sign-in:**
-  1. Open the `url` output.
-  2. Sign in as the bootstrap admin. The password is in Secrets Manager under `bootstrap_admin_secret_name`.
-  3. Remove `bootstrap_admin_email` from `terraform.tfvars` and apply again.
+- The site answers with an error until step 5: nothing runs yet.
 
-**5. Production:** the same as step 4, in `envs/production`. Apply it only when you need it, because it costs money.
+**4. GitHub:** create the `staging` and `production` environments and the repository variables. The full list is in [CD-ARCHITECTURE.md, one-time GitHub setup](../docs/ci-cd/CD-ARCHITECTURE.md#one-time-github-setup-after-the-aws-infrastructure-exists). For staging:
+- `APP_URL` = the `url` output.
+- `SMOKE_TEST_EMAIL` = `smoke_test_email`. `SMOKE_TEST_PASSWORD` = the value of the secret named by `smoke_test_secret_name` (Secrets Manager console). The backend creates this user (ENGINEER, no team) on its first start, so the first release can pass the signed-in check.
+- Variable `E2E_SUITE` = `limited` for now: the full journeys need accounts that step 5 creates through the running app.
+- `CD_STAGING_ENABLED=true` turns on automatic staging deployments.
 
-**6. GitHub:** create the `staging` and `production` environments and the repository variables. The full list is in [CD-ARCHITECTURE.md, one-time GitHub setup](../docs/ci-cd/CD-ARCHITECTURE.md#one-time-github-setup-after-the-aws-infrastructure-exists). Setting `CD_STAGING_ENABLED=true` turns on automatic staging deployments.
+**5. First release to staging.** Merge to `main` (or re-run CI on `main`): CI publishes the images and deploys them. Or run Actions → Deploy → `staging` with a commit CI already published. The deployment scales each service from 0 to its `DesiredCount`; if the release fails, it goes back to 0 tasks. Then:
+1. Sign in as the bootstrap admin (password in Secrets Manager under `bootstrap_admin_secret_name`), then remove `bootstrap_admin_email` from `terraform.tfvars` and apply again.
+2. `cd e2e && node setup-staging.mjs` (the E2E accounts and policy), then set `E2E_SUITE` back to `full`.
+3. Promote a **later** release to production, not this first one: it ran only the read-only journeys.
+
+**6. Production:** steps 3 and 4 in `envs/production` (apply it only when you need it, it costs money), then Actions → Deploy → `production` with a commit staging qualified. Its first release starts the tasks after approval.
 
 ## Day-2 operations
 
@@ -139,12 +131,13 @@ terraform output
 |---|---|
 | Deploy a new version | The CD workflow does it: it registers a new task definition revision with the new image and updates the service. ECS deploys it **blue/green**: new tasks start in whichever of the service's two target groups is idle (ECS alternates them, so `*-green` is not always the new one), the listener rule moves traffic over, and the old tasks stay ready for `deployment_bake_time_minutes` (default 10, allowed 5–15 so a deployment and its rollback fit the deploy role's 60-minute session). Terraform ignores which revision a service runs and the listener rule weights. Database migrations must be backward compatible (expand/contract), because the old version keeps running against the migrated database. |
 | Change CPU, memory or environment variables | Edit Terraform and apply. That registers a new revision; the next deployment rolls it out. |
+| Change the task count | Edit `backend_desired_count` / `frontend_desired_count` and apply: that only changes the service tag `DesiredCount`. The next deployment scales to it. |
 | Roll back | During the bake, ECS moves traffic back to the old tasks by itself when the `<name>-<component>-deployment-5xx` alarm fires, and the CD script does the same when its release check fails (wrong version answered, page broken, test user cannot sign in). After the bake, redeploy an earlier commit SHA. |
 | Rotate the DB password | Increase `password_version` in `modules/database`, apply, then redeploy the backend. |
 | Rotate the JWT key | Increase `jwt_secret_version`, apply, redeploy. Everyone is signed out. |
 | Enable real AWS provisioning | Attach the needed policy to the role named by the `backend_task_role_name` output, and set `CLOUDFORGE_PROVISIONING_AWS_MODE`. |
 | Custom domain | Issue an ACM certificate in **us-east-1**, then set `domain_name` and `acm_certificate_arn` and apply. Point DNS at `cloudfront_domain_name`. |
-| Tear down staging | `infra/scripts/staging.sh down` (set `CD_STAGING_ENABLED` to `false` first; the database is not kept). `status` lists what is left, `up [commit]` recreates it from images already in ECR. |
+| Tear down staging | `infra/scripts/staging.sh down` (set `CD_STAGING_ENABLED` to `false` first; the database is not kept). `status` lists what is left, `up` recreates it with 0 tasks and prints the steps to start the first release. |
 
 ## Validating changes locally
 

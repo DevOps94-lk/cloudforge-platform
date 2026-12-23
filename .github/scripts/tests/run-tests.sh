@@ -66,7 +66,9 @@ case "$1 $2" in
     if [[ ! -d "$d" ]]; then
       echo '{"services":[],"failures":[{"arn":"x","reason":"MISSING"}]}'; exit 0
     fi
-    # ecs/<svc>/strategy (default BLUE_GREEN), bake (minutes, default 0), alarms-off (no rollback alarm)
+    # ecs/<svc>/strategy (default BLUE_GREEN), bake (minutes, default 0), alarms-off (no rollback alarm),
+    # desired (desiredCount, default 1), tag (the DesiredCount tag Terraform sets, default 1; no-tag:
+    # none). Tags come back only with --include TAGS, like ECS.
     # Like ECS, the deployment update-service started shows up a moment later: the first describe
     # after update-service (ecs/<svc>/lag, or ecs/<svc>/never-recorded for every describe) still
     # shows the earlier one.
@@ -77,10 +79,14 @@ case "$1 $2" in
       --arg strategy "$(cat "$d/strategy" 2>/dev/null || echo BLUE_GREEN)" \
       --arg bake "$(cat "$d/bake" 2>/dev/null || echo 0)" --arg svc "$svc" \
       --argjson alarm "$([[ -f "$d/alarms-off" ]] && echo false || echo true)" \
-      '{failures: [], services: [{status: "ACTIVE", taskDefinition: $td,
+      --argjson desired "$(cat "$d/desired" 2>/dev/null || echo 1)" \
+      --arg tag "$(cat "$d/tag" 2>/dev/null || echo 1)" \
+      --argjson tags "$([[ "$(arg --include "$@")" == TAGS && ! -f "$d/no-tag" ]] && echo true || echo false)" \
+      '{failures: [], services: [{status: "ACTIVE", taskDefinition: $td, desiredCount: $desired,
         deploymentConfiguration: {strategy: $strategy, bakeTimeInMinutes: $bake,
           alarms: {alarmNames: ["cloudforge-staging-\($svc)-deployment-5xx"], enable: $alarm, rollback: $alarm}},
-        currentServiceDeployment: (if $dep == "" then null else $dep end)}]}' ;;
+        currentServiceDeployment: (if $dep == "" then null else $dep end)}
+        + (if $tags then {tags: [{key: "Project", value: "cloudforge"}, {key: "DesiredCount", value: $tag}]} else {} end)]}' ;;
   "cloudwatch describe-alarms")
     # alarm-state: StateValue of every alarm (default OK)
     names=(); collect=0
@@ -135,7 +141,10 @@ case "$1 $2" in
     out=$(jq --arg arn "$arn" '{taskDefinition: (del(.tags) + {taskDefinitionArn: $arn})}' <<<"$input")
     mkdir -p "$S/td/by-arn"; echo "$out" >"$S/td/by-arn/${family}_$n"; echo "$out" ;;
   "ecs update-service")
-    svc=$(arg --service "$@"); td=$(arg --task-definition "$@")
+    svc=$(arg --service "$@"); td=$(arg --task-definition "$@"); count=$(arg --desired-count "$@")
+    if [[ -n "$count" ]]; then echo "$count" >"$S/ecs/$svc/desired"; echo "$svc $count" >>"$S/scales"; fi
+    # Only the task count changed: no new deployment.
+    if [[ -z "$td" ]]; then echo "$svc"; exit 0; fi
     echo "$svc $td" >>"$S/updates"
     n=$(( $(cat "$S/deployments/.count" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$S/deployments/.count"
     f="$S/deployments/$n"; mkdir -p "$f"
@@ -770,6 +779,57 @@ expect_output "backend rolled back by ECS"
 expect_no_call "update-service --cluster cloudforge-staging --service backend"
 expect_output "↩️ frontend is back on $TD1-frontend:1"
 [[ -z "$current" ]] || ! grep -q '| backend |.*✅ live' "$GITHUB_STEP_SUMMARY" || fail_test "backend must not be reported live"
+done_test
+
+# A new environment: Terraform created the services with 0 tasks, a placeholder image and the
+# DesiredCount tag. The first release starts the tasks.
+first_release_world() {
+  ecs_world not-deployed-by-terraform
+  local c
+  for c in backend frontend; do echo 0 >"$MOCK_STATE/ecs/$c/desired"; echo 2 >"$MOCK_STATE/ecs/$c/tag"; done
+}
+new_state; first_release_world
+deploy "first release: a new environment goes from 0 tasks to its DesiredCount tag" 0 DEPLOY_MODE=automatic
+expect_output "First release of backend"
+expect_file "$MOCK_STATE/scales" "backend 2"
+expect_file "$MOCK_STATE/scales" "frontend 2"
+expect_file "$MOCK_STATE/ecs/backend/desired" "2"
+expect_current frontend "$TD1-frontend:2"
+done_test
+
+new_state; first_release_world
+echo rollback >"$MOCK_STATE/ecs/frontend/behaviour"
+deploy "first release: a failed one goes back to 0 tasks, never redeploys the placeholder" nonzero
+expect_output "↩️ frontend is back to 0 tasks"
+expect_output "↩️ backend is back to 0 tasks"
+expect_file "$MOCK_STATE/ecs/backend/desired" "0"
+expect_file "$MOCK_STATE/ecs/frontend/desired" "0"
+expect_no_call "update-service --cluster cloudforge-staging --service backend --task-definition $TD1-backend:1"
+done_test
+
+new_state; ecs_world; echo 2 >"$MOCK_STATE/ecs/backend/tag"
+deploy "deploy: a changed DesiredCount tag changes the task count with the release" 0
+expect_output "Task count of backend: 1 → 2"
+expect_file "$MOCK_STATE/scales" "backend 2"
+expect_no_call "--service frontend --task-definition $TD1-frontend:2 --desired-count"
+done_test
+
+new_state; ecs_world; touch "$MOCK_STATE/ecs/frontend/no-tag"
+deploy "preflight: a service without the DesiredCount tag is refused before any change" nonzero
+expect_output "No task count"
+expect_no_call "register-task-definition"
+expect_no_call "update-service"
+done_test
+
+new_state; ecs_world; echo 0 >"$MOCK_STATE/ecs/backend/desired"
+active="$MOCK_STATE/td/by-arn/cloudforge-staging-backend_1"
+jq --arg d "$D_BACKEND" '.taskDefinition.containerDefinitions[0].image |= (split(":")[0] + "@" + $d)' \
+  "$active" >"$MOCK_STATE/backend-active"
+mv "$MOCK_STATE/backend-active" "$active"
+in_ecr cloudforge-backend "$SHA" "$D_BACKEND"
+deploy "retry: the image of a stopped first release with 0 tasks is not taken as live" 0 DEPLOY_MODE=automatic
+expect_file "$MOCK_STATE/updates" "backend arn"
+expect_file "$MOCK_STATE/scales" "backend 1"
 done_test
 
 new_state; ecs_world; rm -rf "$MOCK_STATE/ecs/frontend"

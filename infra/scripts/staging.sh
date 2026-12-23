@@ -3,7 +3,7 @@
 #
 #   infra/scripts/staging.sh status        list the staging resources that still exist (read-only)
 #   infra/scripts/staging.sh down          destroy staging (asks before changing anything)
-#   infra/scripts/staging.sh up [commit]   recreate staging running <commit> (default: origin/main)
+#   infra/scripts/staging.sh up            recreate staging (0 tasks; the Deploy workflow starts the app)
 #
 # Needs terraform, aws and git, AWS credentials for the account, and infra/envs/staging/backend.hcl
 # plus terraform.tfvars (see their .example files).
@@ -77,23 +77,13 @@ down() {
   status
 }
 
+# Terraform creates the services with 0 tasks and no application version: the first release goes
+# through the Deploy workflow (provenance check, release check, journeys) like every other one.
 up() {
   preflight
-  local tag="${1:-}"
-  if [[ -z "$tag" ]]; then
-    git fetch --quiet origin main
-    tag=$(git rev-parse origin/main)
-  fi
-  [[ "$tag" =~ ^[0-9a-f]{40}$ ]] || die "Give a full 40-character commit SHA, got: $tag"
-
-  # Both images must already be in ECR (pushed by CI for that commit on main).
-  local repo
-  for repo in cloudforge-backend cloudforge-frontend; do
-    aws ecr describe-images --region "$region" --repository-name "$repo" --image-ids "imageTag=$tag" \
-      --query 'imageDetails[0].imageTags' --output text >/dev/null 2>&1 \
-      || die "$repo:$tag is not in ECR. Use a commit whose CI run on main published images."
-  done
-  echo "Images for $tag found in ECR."
+  [[ -z "${1:-}" ]] || die "up takes no commit any more: Terraform starts no application version. Run Actions → Deploy afterwards."
+  grep -Eq '^[[:space:]]*smoke_test_email[[:space:]]*=' "$dir/terraform.tfvars" \
+    || die "Set smoke_test_email in terraform.tfvars (the GitHub secret SMOKE_TEST_EMAIL): the first release signs in as that user."
 
   if ! grep -Eq '^[[:space:]]*bootstrap_admin_email[[:space:]]*=[[:space:]]*"[^"]+@[^"]+"' "$dir/terraform.tfvars"; then
     echo "WARNING: bootstrap_admin_email is not set in terraform.tfvars. The new database is empty,"
@@ -103,20 +93,24 @@ up() {
   local plan="$dir/up.tfplan"
   # shellcheck disable=SC2064 # expanded now on purpose: $plan is local to this function
   trap "rm -f '$plan'" EXIT
-  terraform -chdir="$dir" plan -input=false -var "image_tag=$tag" -out=up.tfplan
+  terraform -chdir="$dir" plan -input=false -out=up.tfplan
   confirm "create staging"
   terraform -chdir="$dir" apply -input=false up.tfplan
 
   echo
-  echo "Staging is up, running $tag at: $(terraform -chdir="$dir" output -raw url)"
+  echo "Staging infrastructure is up (no tasks yet) at: $(terraform -chdir="$dir" output -raw url)"
   cat <<'EOF'
-Next (by hand):
-  1. GitHub → Settings → Environments → staging: set APP_URL to the URL above if it changed
-     (a new CloudFront distribution gets a new address).
-  2. Sign in as the bootstrap admin (password in the Secrets Manager secret named by
-     `terraform output bootstrap_admin_secret_name`) and create the smoke-test user again
-     (ENGINEER, no team, no manager) with the password stored in SMOKE_TEST_PASSWORD.
-  3. Set the repository variable CD_STAGING_ENABLED to true.
+Next (by hand), GitHub → Settings → Environments → staging:
+  1. APP_URL: the URL above, if it changed (a new CloudFront distribution gets a new address).
+  2. SMOKE_TEST_PASSWORD: the new database creates the smoke-test user with the password in the
+     Secrets Manager secret `terraform output smoke_test_secret_name` (read it in the console).
+     SMOKE_TEST_EMAIL stays smoke_test_email from terraform.tfvars.
+  3. Variable E2E_SUITE = limited: the full journeys need accounts that only step 5 can create.
+Then:
+  4. Set the repository variable CD_STAGING_ENABLED to true and run Actions → Deploy (staging, the
+     latest commit of main). This first release starts the tasks.
+  5. cd e2e && node setup-staging.mjs, then set E2E_SUITE back to full. Promote a later release to
+     production, not this first one (it ran only the read-only journeys).
 EOF
 }
 

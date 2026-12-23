@@ -13,11 +13,6 @@ variable "github_repository" {
   type        = string
 }
 
-variable "image_tag" {
-  description = "Image tag (commit SHA) both images must already have in ECR for the first apply."
-  type        = string
-}
-
 variable "allow_image_push" {
   description = "Whether this environment's deploy role may push images (true only where images are first deployed)."
   type        = bool
@@ -76,6 +71,12 @@ variable "acm_certificate_arn" {
 variable "bootstrap_admin_email" {
   type    = string
   default = null
+}
+
+variable "smoke_test_email" {
+  description = "Deployment smoke-test user, created on the first start of a new database (password in Secrets Manager)."
+  type        = string
+  default     = null
 }
 
 variable "mock_provisioning_worker" {

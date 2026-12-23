@@ -59,7 +59,6 @@ module "environment" {
 
   environment       = "staging"
   github_repository = var.github_repository
-  image_tag         = var.image_tag
   # Images are pushed once, by the staging deployment; production promotes the same images.
   allow_image_push = true
 
@@ -76,6 +75,7 @@ module "environment" {
   acm_certificate_arn = var.acm_certificate_arn
 
   bootstrap_admin_email = var.bootstrap_admin_email
+  smoke_test_email      = var.smoke_test_email
   # The end-to-end journey (e2e/) approves a namespace request and waits for its provisioning job.
   mock_provisioning_worker = true
   log_retention_days       = 14

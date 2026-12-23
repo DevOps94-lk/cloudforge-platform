@@ -108,15 +108,22 @@ read and run on its own.
       deployment alarm with rollback enabled. No deployment alarm is already in `ALARM`: ECS ignores alarms
       that are firing when a deployment starts, so that release would have no automatic rollback. (A manual
       run can override this with `ignore_active_alarms`, only to ship a fix.) The bake time must fit the
-      time budget (below).
+      time budget (below). Each service has a `DesiredCount` tag (the task count Terraform wants).
    1. For backend, then frontend:
       1. Record the service's current task definition (for rollback).
       2. Read the family's latest task definition with its tags; Terraform owns everything except the image.
          It must have exactly one container, named after the component.
       3. Register a new revision with only the image changed, to `…/cloudforge-<component>@sha256:<digest>`,
          keeping the tags (except AWS-reserved `aws:*`). Check the registered revision really has that image.
-      4. Update the service. ECS starts green tasks in whichever target group is idle, waits until they are
-         healthy, then moves the ALB listener rule's weights from blue's group to green's (100/0 → 0/100).
+      4. Update the service, with `--desired-count` from the `DesiredCount` tag when the service runs a
+         different number of tasks. ECS starts green tasks in whichever target group is idle, waits until
+         they are healthy, then moves the ALB listener rule's weights from blue's group to green's
+         (100/0 → 0/100).
+         - **First release of a new environment:** Terraform created the service with 0 tasks and a
+           placeholder image, so this deployment scales it from 0 to `DesiredCount`. If it fails, rollback
+           sets the service back to 0 tasks (the placeholder revision can never start, so it is not
+           redeployed). A service with 0 tasks never counts as "already live" on a retry, and a release
+           that ends with 0 tasks fails.
       5. The script follows that one *service deployment* (`describe-service-deployments`) until production
          traffic is on green. Blue's tasks keep running.
       - **Retry** (automatic mode, after a cancelled or failed attempt): if the service already runs this
@@ -250,10 +257,13 @@ ECR automatically expires only untagged images. Tagged releases remain available
    - `CD_STAGING_ENABLED`: `true`. Turns on publishing and the automatic staging deployment. Until then CI
      never touches AWS.
 
-**Smoke-test user**, once per environment: as a platform admin, invite a dedicated address (for example
-`smoke-staging@…`) with only the `ENGINEER` role, no team and no manager, and register it with a long
-random password. The release check only signs in and reads its own profile. Rotate the password like any
-other secret.
+**Smoke-test user**, once per environment: set `smoke_test_email` in the environment's
+`terraform.tfvars` (for example `smoke-staging@…`). Terraform generates its password into Secrets Manager
+(output `smoke_test_secret_name`), and the backend creates the user, with only the `ENGINEER` role, no team
+and no manager, when it first starts on the new database. It exists before the first release's signed-in
+check, although the environment ran nothing before. Copy the password into `SMOKE_TEST_PASSWORD`. An
+existing account is never changed: to rotate, change the password in the app and update the secret.
+The release check only signs in and reads its own profile.
 
 Apart from `SMOKE_TEST_PASSWORD` and the E2E passwords, none of these are secrets: role ARNs, URLs and account IDs aren't credentials. No AWS secret is stored in GitHub at all.
 
@@ -280,3 +290,8 @@ real blue/green deployment:
 - The end-to-end journeys pass against real staging (the page selectors and the mock provisioning worker,
   which arrives with the first deploy after `terraform apply`), and a failing journey rolls back.
 - Migrating an existing rolling service in place. Staging is rebuilt from scratch, so this is not needed now.
+- **First release from 0 tasks** (mocked only): ECS blue/green accepts `update-service` with a new revision
+  and `--desired-count` on a service with 0 tasks, and the rollback to 0 tasks during and after the bake.
+  Drill once on staging (`staging.sh down`, `up`, then Deploy, once passing and once with a broken release).
+- `describe-services --include TAGS` works with the deploy role's `ecs:ListTagsForResource` on its two
+  services.

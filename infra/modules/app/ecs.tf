@@ -23,10 +23,18 @@ data "aws_region" "current" {}
 locals {
   container_port  = 8080
   bootstrap_admin = var.bootstrap_admin_email != null
+  smoke_test      = var.smoke_test_email != null
+
+  # Terraform never chooses which application version runs. The task definitions it registers carry
+  # this placeholder tag (no such image exists) and the services start with 0 tasks; the Deploy
+  # workflow registers the real images by digest and scales each service to its DesiredCount tag. So
+  # even an environment's first release goes through provenance, staging receipt and approval.
+  placeholder_tag = "not-deployed-by-terraform"
 
   backend_secret_arns = concat(
     [var.database_password_secret_arn, aws_secretsmanager_secret.jwt.arn],
     aws_secretsmanager_secret.bootstrap_admin[*].arn,
+    aws_secretsmanager_secret.smoke_test[*].arn,
   )
 
   # Read-only root filesystem: the only writable path is an empty /tmp volume.
@@ -98,7 +106,7 @@ resource "aws_ecs_task_definition" "backend" {
 
   container_definitions = jsonencode([merge(local.hardened_container, {
     name      = "backend"
-    image     = "${var.backend_repository_url}:${var.image_tag}"
+    image     = "${var.backend_repository_url}:${local.placeholder_tag}"
     essential = true
 
     portMappings = [{ containerPort = local.container_port, hostPort = local.container_port, protocol = "tcp" }]
@@ -116,6 +124,9 @@ resource "aws_ecs_task_definition" "backend" {
         { name = "CLOUDFORGE_BOOTSTRAP_ADMIN_EMAIL", value = var.bootstrap_admin_email },
         { name = "CLOUDFORGE_BOOTSTRAP_ADMIN_DISPLAY_NAME", value = "Platform Admin" },
       ] : [],
+      local.smoke_test ? [
+        { name = "CLOUDFORGE_BOOTSTRAP_SMOKE_USER_EMAIL", value = var.smoke_test_email },
+      ] : [],
       # Background jobs for the end-to-end journey: approved namespace requests are "created" by the
       # simulated provider. AWS accounts and GCP projects stay disabled.
       var.mock_provisioning_worker ? [
@@ -131,6 +142,8 @@ resource "aws_ecs_task_definition" "backend" {
       ],
       [for arn in aws_secretsmanager_secret.bootstrap_admin[*].arn :
       { name = "CLOUDFORGE_BOOTSTRAP_ADMIN_PASSWORD", valueFrom = arn }],
+      [for arn in aws_secretsmanager_secret.smoke_test[*].arn :
+      { name = "CLOUDFORGE_BOOTSTRAP_SMOKE_USER_PASSWORD", valueFrom = arn }],
     )
 
     # Same probe as the image's HEALTHCHECK. Start period covers Flyway migrations on first boot.
@@ -160,7 +173,9 @@ resource "aws_ecs_service" "backend" {
   name            = "backend"
   cluster         = aws_ecs_cluster.this.id
   task_definition = aws_ecs_task_definition.backend.arn
-  desired_count   = var.backend_desired_count
+  # Created empty; the Deploy workflow scales it to the DesiredCount tag with the first release.
+  desired_count = 0
+  tags          = { DesiredCount = tostring(var.backend_desired_count) }
 
   capacity_provider_strategy {
     capacity_provider = var.use_fargate_spot ? "FARGATE_SPOT" : "FARGATE"
@@ -207,8 +222,9 @@ resource "aws_ecs_service" "backend" {
 
   propagate_tags = "SERVICE"
 
+  # The Deploy workflow owns the running revision and the task count (from the DesiredCount tag).
   lifecycle {
-    ignore_changes = [task_definition]
+    ignore_changes = [task_definition, desired_count]
   }
 
   depends_on = [
@@ -266,7 +282,7 @@ resource "aws_ecs_task_definition" "frontend" {
 
   container_definitions = jsonencode([merge(local.hardened_container, {
     name      = "frontend"
-    image     = "${var.frontend_repository_url}:${var.image_tag}"
+    image     = "${var.frontend_repository_url}:${local.placeholder_tag}"
     essential = true
 
     portMappings = [{ containerPort = local.container_port, hostPort = local.container_port, protocol = "tcp" }]
@@ -295,7 +311,9 @@ resource "aws_ecs_service" "frontend" {
   name            = "frontend"
   cluster         = aws_ecs_cluster.this.id
   task_definition = aws_ecs_task_definition.frontend.arn
-  desired_count   = var.frontend_desired_count
+  # Created empty; the Deploy workflow scales it to the DesiredCount tag with the first release.
+  desired_count = 0
+  tags          = { DesiredCount = tostring(var.frontend_desired_count) }
 
   capacity_provider_strategy {
     capacity_provider = var.use_fargate_spot ? "FARGATE_SPOT" : "FARGATE"
@@ -342,8 +360,9 @@ resource "aws_ecs_service" "frontend" {
 
   propagate_tags = "SERVICE"
 
+  # The Deploy workflow owns the running revision and the task count (from the DesiredCount tag).
   lifecycle {
-    ignore_changes = [task_definition]
+    ignore_changes = [task_definition, desired_count]
   }
 
   depends_on = [

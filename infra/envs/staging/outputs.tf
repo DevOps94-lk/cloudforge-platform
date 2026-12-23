@@ -23,3 +23,8 @@ output "bootstrap_admin_secret_name" {
   description = "Read the first admin's password here (Secrets Manager console)."
   value       = module.environment.bootstrap_admin_secret_name
 }
+
+output "smoke_test_secret_name" {
+  description = "The smoke-test user's password: copy it into the GitHub environment secret SMOKE_TEST_PASSWORD."
+  value       = module.environment.smoke_test_secret_name
+}

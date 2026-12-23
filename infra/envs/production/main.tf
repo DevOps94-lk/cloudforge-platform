@@ -60,7 +60,6 @@ module "environment" {
 
   environment       = "production"
   github_repository = var.github_repository
-  image_tag         = var.image_tag
   # Production never builds or pushes images: it promotes what staging already tested.
   allow_image_push = false
 
@@ -77,6 +76,7 @@ module "environment" {
   acm_certificate_arn = var.acm_certificate_arn
 
   bootstrap_admin_email = var.bootstrap_admin_email
+  smoke_test_email      = var.smoke_test_email
   log_retention_days    = 90
 
   deletion_protection         = var.deletion_protection
