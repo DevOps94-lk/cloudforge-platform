@@ -99,7 +99,6 @@ module "app" {
 
   backend_repository_url  = data.aws_ecr_repository.backend.repository_url
   frontend_repository_url = data.aws_ecr_repository.frontend.repository_url
-  image_tag               = var.image_tag
 
   database_jdbc_url            = module.database.jdbc_url
   database_username            = module.database.username
@@ -113,6 +112,7 @@ module "app" {
   acm_certificate_arn = var.acm_certificate_arn
 
   bootstrap_admin_email       = var.bootstrap_admin_email
+  smoke_test_email            = var.smoke_test_email
   mock_provisioning_worker    = var.mock_provisioning_worker
   log_retention_days          = var.log_retention_days
   deletion_protection         = var.deletion_protection

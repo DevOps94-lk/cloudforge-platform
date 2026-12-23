@@ -30,6 +30,10 @@ output "bootstrap_admin_secret_name" {
   value = module.app.bootstrap_admin_secret_name
 }
 
+output "smoke_test_secret_name" {
+  value = module.app.smoke_test_secret_name
+}
+
 output "database_identifier" {
   value = module.database.identifier
 }

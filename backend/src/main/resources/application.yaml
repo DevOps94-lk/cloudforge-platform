@@ -93,6 +93,10 @@ cloudforge:
       email: ${CLOUDFORGE_BOOTSTRAP_ADMIN_EMAIL:}
       password: ${CLOUDFORGE_BOOTSTRAP_ADMIN_PASSWORD:}
       display-name: ${CLOUDFORGE_BOOTSTRAP_ADMIN_DISPLAY_NAME:}
+    smoke-user:
+      # Creates the deployment smoke-test user (ENGINEER) when set and the account does not exist yet.
+      email: ${CLOUDFORGE_BOOTSTRAP_SMOKE_USER_EMAIL:}
+      password: ${CLOUDFORGE_BOOTSTRAP_SMOKE_USER_PASSWORD:}
   maintenance:
     cron: "0 30 3 * * *"          # daily data-retention cleanup; "-" disables it
     refresh-token-retention: P30D  # expired refresh tokens kept for incident analysis

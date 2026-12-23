@@ -9,11 +9,6 @@ variable "github_repository" {
   default     = "DevOps94-lk@207823658/cloudforge-platform@1496546530"
 }
 
-variable "image_tag" {
-  description = "Commit SHA whose images are already in ECR (first apply only; the CD workflow deploys after that)."
-  type        = string
-}
-
 variable "domain_name" {
   type    = string
   default = null
@@ -27,4 +22,10 @@ variable "acm_certificate_arn" {
 variable "bootstrap_admin_email" {
   type    = string
   default = null
+}
+
+variable "smoke_test_email" {
+  description = "Deployment smoke-test user, created on the first start of a new database (password in Secrets Manager)."
+  type        = string
+  default     = null
 }

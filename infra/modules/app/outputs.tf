@@ -46,3 +46,7 @@ output "backend_task_role_name" {
 output "bootstrap_admin_secret_name" {
   value = one(aws_secretsmanager_secret.bootstrap_admin[*].name)
 }
+
+output "smoke_test_secret_name" {
+  value = one(aws_secretsmanager_secret.smoke_test[*].name)
+}

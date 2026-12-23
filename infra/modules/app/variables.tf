@@ -32,11 +32,6 @@ variable "frontend_repository_url" {
   type = string
 }
 
-variable "image_tag" {
-  description = "Image tag (commit SHA) for the first task definitions. Later deployments are done by the CD workflow."
-  type        = string
-}
-
 # ---- database ----------------------------------------------------------------------------------
 
 variable "database_jdbc_url" {
@@ -65,9 +60,16 @@ variable "backend_memory" {
   default     = 1024
 }
 
+# Task counts: written to each service's DesiredCount tag. The Deploy workflow applies them with the
+# next release (Terraform creates the services with 0 tasks and then leaves the count alone).
 variable "backend_desired_count" {
   type    = number
   default = 1
+
+  validation {
+    condition     = var.backend_desired_count >= 1
+    error_message = "backend_desired_count must be at least 1."
+  }
 }
 
 variable "frontend_cpu" {
@@ -83,6 +85,11 @@ variable "frontend_memory" {
 variable "frontend_desired_count" {
   type    = number
   default = 1
+
+  validation {
+    condition     = var.frontend_desired_count >= 1
+    error_message = "frontend_desired_count must be at least 1."
+  }
 }
 
 variable "use_fargate_spot" {
@@ -132,6 +139,12 @@ variable "cloudfront_price_class" {
 
 variable "bootstrap_admin_email" {
   description = "Creates the first platform administrator. Unset after the first sign-in."
+  type        = string
+  default     = null
+}
+
+variable "smoke_test_email" {
+  description = "Creates the deployment smoke-test user (ENGINEER, no team) on a new database, so an environment's first release can pass the signed-in release check. Keep it set: an existing account is never changed."
   type        = string
   default     = null
 }

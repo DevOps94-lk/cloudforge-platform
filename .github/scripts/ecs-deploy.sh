@@ -33,9 +33,12 @@
 #   (seconds, default 10).
 #
 # Terraform owns the cluster, the services (strategy BLUE_GREEN, bake time, alarms) and everything in
-# the task definitions except the image. The deployment:
-#   0. preflight, before any change: both services are BLUE_GREEN with rollback alarms enabled, no
-#      deployment alarm is already in ALARM, and the bake time fits the time budget
+# the task definitions except the image. It creates the services with 0 tasks and a placeholder image
+# and records the wanted task count in the service tag DesiredCount; deployments own the running
+# revision and the count. The first release of a new environment starts its tasks (0 → DesiredCount).
+# The deployment:
+#   0. preflight, before any change: both services are BLUE_GREEN with rollback alarms enabled and a
+#      DesiredCount tag, no deployment alarm is already in ALARM, and the bake time fits the time budget
 #   1. backend, then frontend (a new frontend must never call an older API):
 #        register a revision of the family's latest task definition with only the image changed,
 #        update the service, and wait until ECS has moved production traffic to it ("green").
@@ -50,7 +53,7 @@
 # as well, so a release is never reported done while ECS could still roll it back.
 # Any failure moves traffic back: a deployment still baking is stopped with ROLLBACK (traffic returns
 # to blue at once); one that already finished is redeployed with its previous revision, followed to
-# the end and checked. ECS also rolls back by itself (circuit breaker, deployment alarm). Database migrations are NOT rolled back:
+# the end and checked. A failed first release goes back to 0 tasks (nothing ran before it). ECS also rolls back by itself (circuit breaker, deployment alarm). Database migrations are NOT rolled back:
 # Flyway migrations must stay backward compatible with the previous release (expand, then contract).
 set -euo pipefail
 shopt -s inherit_errexit
@@ -210,15 +213,31 @@ wait_for() {
 # through), started (1 when this run started that deployment; empty when an earlier attempt did).
 # tracked lists components with a deployment, in the order they were started or found.
 # before: the service's deployment ARN before this run changed it, so the new one can be told apart.
-declare -A previous=() deployment=() started=() before=()
+# previous_count: the service's task count before this run; target: its DesiredCount tag (preflight).
+declare -A previous=() deployment=() started=() before=() previous_count=() target=()
 tracked=()
 bake_minutes=0 # longest bake time of the two services (preflight)
+
+# desired_count_target <component>: the task count Terraform wants, from the service tag DesiredCount
+# (Terraform creates the service with 0 tasks and leaves the count to deployments).
+desired_count_target() {
+  local out count
+  out=$(aws_call "describe-services $cluster/$1 (tags)" ecs describe-services \
+    --cluster "$cluster" --services "$1" --include TAGS --output json) || return 1
+  count=$(jq -r '[.services[0].tags[]? | select(.key == "DesiredCount") | .value] | first // empty' <<<"$out")
+  if [[ ! "$count" =~ ^[1-9][0-9]?$ ]]; then
+    echo "::error title=No task count::$cluster/$1 has no valid DesiredCount tag (got '${count:-none}'). Apply the environment's Terraform first." >&2
+    return 1
+  fi
+  echo "$count"
+}
 
 # preflight: before any change, refuse what would make the deployment unsafe or unfinishable.
 preflight() {
   local component service bake names alarms firing
   for component in "${components[@]}"; do
     service=$(describe_service "$component") || return 1
+    target[$component]=$(desired_count_target "$component") || return 1
     if [[ "$(jq -r '.deploymentConfiguration.strategy // "ROLLING"' <<<"$service")" != BLUE_GREEN ]]; then
       echo "::error title=Not a blue/green service::$cluster/$component does not use the BLUE_GREEN strategy. Apply the environment's Terraform first." >&2
       return 1
@@ -295,15 +314,18 @@ track() {
 # every step returns explicitly.
 start_component() {
   local component="$1" family="cloudforge-$environment-$1" image service td count input registered new_arn arn
+  local scale=()
   image="$registry/cloudforge-$component@${digest[$component]}"
 
   service=$(describe_service "$component") || return 1
   previous[$component]=$(jq -r '.taskDefinition' <<<"$service") || return 1
   before[$component]=$(jq -r '.currentServiceDeployment // empty' <<<"$service") || return 1
+  previous_count[$component]=$(jq -r '.desiredCount' <<<"$service") || return 1
 
   # Resume a partially completed run (cancelled or re-run). Manual runs still pick up new Terraform
-  # revisions.
-  if [[ "$mode" == automatic ]]; then
+  # revisions. A service with 0 tasks is not live, whatever its revision says (a failed first release
+  # goes back to 0 tasks on the new revision).
+  if [[ "$mode" == automatic && "${previous_count[$component]}" != 0 ]]; then
     td=$(aws_call "describe active task definition" ecs describe-task-definition \
       --task-definition "${previous[$component]}" --output json) || return 1
     if jq -e --arg name "$component" --arg image "$image" \
@@ -353,8 +375,16 @@ start_component() {
   new_arn=$(jq -r '.taskDefinition.taskDefinitionArn' <<<"$registered") || return 1
   echo "Registered $new_arn ($image)"
 
+  if [[ "${previous_count[$component]}" != "${target[$component]}" ]]; then
+    scale=(--desired-count "${target[$component]}")
+    if [[ "${previous_count[$component]}" == 0 ]]; then
+      echo "::notice title=First release of $component::No tasks ran yet (Terraform creates the service with 0): this deployment starts ${target[$component]}."
+    else
+      echo "Task count of $component: ${previous_count[$component]} → ${target[$component]} (DesiredCount tag)"
+    fi
+  fi
   aws_call "update-service $cluster/$component" ecs update-service --cluster "$cluster" --service "$component" \
-    --task-definition "$new_arn" --output text --query 'service.serviceName' >/dev/null || return 1
+    --task-definition "$new_arn" "${scale[@]}" --output text --query 'service.serviceName' >/dev/null || return 1
   # Tracked before its ARN is known: from here on the service has changed, and a failure must undo it.
   track "$component" "" 1
   arn=$(find_deployment "$component" "${before[$component]}") || return 1
@@ -482,8 +512,17 @@ running_revision() {
 # confirm_running: after both deployments ended, each service must run exactly the verified image.
 # Only then does the release count (and staging record it for production).
 confirm_running() {
-  local component td image
+  local component td image service count
   for component in "${components[@]}"; do
+    service=$(describe_service "$component") || return 1
+    count=$(jq -r '.desiredCount' <<<"$service") || return 1
+    if [[ "$count" == 0 ]]; then
+      echo "::error title=No tasks::$cluster/$component runs 0 tasks: nothing serves this release." >&2
+      return 1
+    fi
+    if [[ "$count" != "${target[$component]}" ]]; then
+      echo "::warning title=Task count differs::$cluster/$component runs $count tasks, its DesiredCount tag says ${target[$component]}. The next release applies the tag."
+    fi
     td=$(running_revision "$component") || return 1
     image=$(aws_call "describe-task-definition $td" ecs describe-task-definition --task-definition "$td" --output json \
       | jq -r --arg name "$component" '[.taskDefinition.containerDefinitions[] | select(.name == $name) | .image] | first // empty') \
@@ -506,6 +545,10 @@ rollback() {
     arn="${deployment[$component]}"
     rc=0
     note=""
+    if [[ -n "${started[$component]}" && "${previous_count[$component]:-}" == 0 ]]; then
+      rollback_first_release "$component"
+      continue
+    fi
     # update-service succeeded but the new deployment's ARN was not seen yet: look once more.
     [[ -n "$arn" ]] || arn=$(find_deployment "$component" "${before[$component]}") || arn=""
     if [[ -n "$arn" ]]; then
@@ -561,6 +604,29 @@ rollback() {
   echo "::warning title=Database not rolled back::Traffic is back on the previous version; database migrations of $tag (if any) stay applied."
 }
 
+# rollback_first_release <component>: before this run the service ran 0 tasks (a new environment),
+# and its previous revision is Terraform's placeholder, whose image does not exist: redeploying it
+# can never become healthy. Going back means 0 tasks again, which also ends whatever the new
+# deployment still runs.
+rollback_first_release() {
+  local component="$1" service count="" rc=0
+  aws_call "update-service $cluster/$component (rollback to 0 tasks)" ecs update-service --cluster "$cluster" \
+    --service "$component" --desired-count 0 --output text --query 'service.serviceName' >/dev/null || rc=1
+  if [[ "$rc" -eq 0 ]] && service=$(describe_service "$component"); then
+    count=$(jq -r '.desiredCount' <<<"$service") || count=""
+    [[ "$count" == 0 ]] || rc=1
+  else
+    rc=1
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    echo "↩️ $component is back to 0 tasks (first release: nothing ran before it)"
+    echo "| $component | previous | 0 tasks | ↩️ first release stopped |" >>"$summary"
+  else
+    echo "::error title=Rollback of $component incomplete::Could not set the first release back to 0 tasks${count:+ (desired count: $count)}. Set the service's desired count to 0 by hand (ECS console → service → Update)."
+    echo "| $component | previous | 0 tasks | ❌ rollback incomplete |" >>"$summary"
+  fi
+}
+
 fail() {
   echo "| ${1:-deployment} | \`$tag\` | | ❌ failed |" >>"$summary"
   rollback
@@ -574,7 +640,8 @@ fail() {
   echo "|---|---|---|---|"
 } >>"$summary"
 
-# Automatic deployments only move forward along main's history.
+# Automatic deployments only move forward along main's history. A new environment runs Terraform's
+# placeholder tag (no commit): prints nothing, so the first release always goes ahead.
 running_commit() {
   local service td image tags
   service=$(describe_service backend) || return 1

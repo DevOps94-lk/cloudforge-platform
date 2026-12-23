@@ -112,6 +112,7 @@ data "aws_iam_policy_document" "deploy" {
     sid = "UpdateOwnServices"
     actions = [
       "ecs:DescribeServices",
+      "ecs:ListTagsForResource", # describe-services --include TAGS: the DesiredCount tag Terraform sets
       "ecs:UpdateService",
     ]
     resources = var.ecs_service_arns
