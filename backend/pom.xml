@@ -18,8 +18,8 @@
 		<!-- Not managed by Spring Boot. 3.1.x is the springdoc line for Spring Boot 4.x. -->
 		<springdoc.version>3.3.0</springdoc.version>
 		<!-- Cloud provider SDKs (not managed by Spring Boot); see docs/architecture/provisioning-design.md. -->
-		<aws-sdk.version>2.60.4</aws-sdk.version>
-		<google-cloud-resourcemanager.version>1.107.0</google-cloud-resourcemanager.version>
+		<aws-sdk.version>2.61.3</aws-sdk.version>
+		<google-cloud-resourcemanager.version>1.108.0</google-cloud-resourcemanager.version>
 		<kubernetes-client.version>27.0.1</kubernetes-client.version>
 		<!-- Transitive through kubernetes client-java (27.x ships 1.84: CVE-2026-8763, CVE-2026-13506).
 		     Remove this override once the Kubernetes client brings 1.85 or newer itself (client-java 28.x). -->
