@@ -108,7 +108,9 @@ read and run on its own.
       deployment alarm with rollback enabled. No deployment alarm is already in `ALARM`: ECS ignores alarms
       that are firing when a deployment starts, so that release would have no automatic rollback. (A manual
       run can override this with `ignore_active_alarms`, only to ship a fix.) The bake time must fit the
-      time budget (below). Each service has a `DesiredCount` tag (the task count Terraform wants).
+      time budget (below). Each service has a `DesiredCount` tag (the task count Terraform wants). No
+      deployment of **another** version is still running (an interrupted run's leftover): starting a
+      second one on top would lose the revision to roll back to, so the run stops and says to wait.
    1. For backend, then frontend:
       1. Record the service's current task definition (for rollback).
       2. Read the family's latest task definition with its tags; Terraform owns everything except the image.
@@ -126,9 +128,17 @@ read and run on its own.
            that ends with 0 tasks fails.
       5. The script follows that one *service deployment* (`describe-service-deployments`) until production
          traffic is on green. Blue's tasks keep running.
-      - **Retry** (automatic mode, after a cancelled or failed attempt): if the service already runs this
-        image, the deployment an earlier attempt started is followed to the end like a new one. A release is
+      - **Retry** (after a cancelled or failed attempt): if an attempt of **this** release is still
+        deploying, the re-run follows that deployment to the end instead of starting another, in manual
+        runs (production) too. Automatic runs also skip a service that already runs this image. (A manual
+        run of a commit that is already live and finished deploys it again: that is how a Terraform
+        task-definition change is rolled out.) A release is
         never reported done (and staging never writes its receipt) while ECS could still roll it back.
+        If that deployment must be rolled back, the run asks ECS what it replaced: the deployment's
+        `sourceServiceRevisions` → `describe-service-revisions` → task definition. It then rolls back
+        like its own deployment; a source running Terraform's placeholder image was a first release, so
+        that goes back to 0 tasks. (The source's task count can't be used: after the bake ECS reports
+        it as 0, checked on real staging.)
    2. **Release check, during the bake.** Through CloudFront, like a user (up to 6 tries):
       - `/` is HTML and the JavaScript bundle it references loads with a JavaScript content type.
       - `/version.json` (frontend) and `/api/version` (backend) both report **this commit**. This proves the
@@ -221,7 +231,7 @@ order, and automatic mode skips any that has become older than what staging runs
 | Release check fails during the bake (wrong version answered, page or bundle broken, test user can't sign in) | The script stops both deployments with `stop-service-deployment --stop-type ROLLBACK`: traffic returns to blue, which is still running |
 | An end-to-end journey fails or hangs during the bake | Same as a failed release check. Download the `e2e-<environment>-<sha>` artifact for the screenshots. If the test itself is wrong (not the release), fix the test; to ship in the meantime, clear `E2E_SUITE` for that environment |
 | Deployment already finished, then something fails | (e.g. the frontend fails after the backend has baked) The finished service is updated back to its recorded task definition — a new blue/green deployment, followed to the end; then the script checks the service really runs that revision |
-| A retry finds a deployment an earlier attempt started | Followed to the end. If ECS rolls it back, the run is red. If it had already finished and something else fails, the run cannot know its previous revision: it says so, and the service must be restored by hand |
+| A retry finds a deployment an earlier attempt started | Followed to the end. If ECS rolls it back, the run is red. If it had already finished and something else fails, the revision it replaced comes from ECS (the deployment's source service revision) and is redeployed. Only if ECS names no single source revision does the run say so, and the service must be restored by hand |
 | A deployment alarm is already firing | Preflight refuses, nothing changes. Fix the cause; to ship the fix itself, run Deploy manually with `ignore_active_alarms` (no alarm rollback for that one deployment) |
 | Credentials about to expire | Forward waits stop 15 minutes early so recovery can still run. If recovery cannot finish either, the run names each service whose rollback is incomplete |
 | Timeout or AWS keeps failing | Same: updated services go back to blue, the run is red with the reason |
@@ -279,7 +289,11 @@ real blue/green deployment:
 
 - The deploy role can call `ecs:DescribeServiceDeployments` and `ecs:StopServiceDeployment` with its scope
   (the two services and their `service-deployment/<cluster>/<service>/*` ARNs, as AWS documents both as
-  required), and `cloudwatch:DescribeAlarms` scoped to the two deployment alarms.
+  required), `ecs:DescribeServiceRevisions` (the services and their `service-revision/<cluster>/<service>/*`
+  ARNs), and `cloudwatch:DescribeAlarms` scoped to the two deployment alarms.
+- Checked read-only on real staging: a finished service deployment lists one `sourceServiceRevisions`
+  entry, and `describe-service-revisions` returns its task definition. Not yet run: the whole retry
+  rollback with the deploy role's own permissions.
 - `/api/version` and `/version.json` report the commit in the real images (`REVISION` build argument), and
   the smoke-test user's sign-in works through CloudFront.
 - Target groups alternate correctly over two releases in a row (A → B → C), with a `terraform plan` between.

@@ -123,8 +123,18 @@ case "$1 $2" in
       IN_PROGRESS:BAKE_TIME | SUCCESSFUL:*) cp "$f/target" "$S/ecs/$svc/current" ;;
       ROLLBACK_SUCCESSFUL:*) cp "$f/source" "$S/ecs/$svc/current" ;;
     esac
-    jq -n --arg s "$status" --arg st "$stage" --arg r "${reason:-}" \
-      '{failures: [], serviceDeployments: [{status: $s, statusReason: $r} + (if $st == "-" then {} else {lifecycleStage: $st} end)]}' ;;
+    # The revision it replaced: deployments/<id>/source (its task definition); no-source: ECS names
+    # none. Like real ECS after the bake, the source's requestedTaskCount is 0 (blue scaled down).
+    jq -n --arg s "$status" --arg st "$stage" --arg r "${reason:-}" --arg id "$id" --arg svc "$svc" \
+      --argjson count 0 \
+      --argjson src "$([[ -f "$f/no-source" ]] && echo false || echo true)" \
+      '{failures: [], serviceDeployments: [{status: $s, statusReason: $r,
+          sourceServiceRevisions: (if $src then [{arn: "arn:aws:ecs:ap-south-1:123456789012:service-revision/cloudforge-staging/\($svc)/src-\($id)", requestedTaskCount: $count}] else [] end)}
+        + (if $st == "-" then {} else {lifecycleStage: $st} end)]}' ;;
+  "ecs describe-service-revisions")
+    rev=$(arg --service-revision-arns "$@"); id="${rev##*/src-}"
+    echo "describe-service-revisions $id" >>"$S/revision-lookups"
+    jq -n --arg td "$(cat "$S/deployments/$id/source")" '{failures: [], serviceRevisions: [{taskDefinition: $td}]}' ;;
   "ecs stop-service-deployment")
     id=$(arg --service-deployment-arn "$@"); echo "$(arg --stop-type "$@")" >"$S/deployments/${id##*/}/stopped"
     echo "stopped ${id##*/}" >>"$S/stops" ;;
@@ -779,6 +789,72 @@ expect_output "backend rolled back by ECS"
 expect_no_call "update-service --cluster cloudforge-staging --service backend"
 expect_output "↩️ frontend is back on $TD1-frontend:1"
 [[ -z "$current" ]] || ! grep -q '| backend |.*✅ live' "$GITHUB_STEP_SUMMARY" || fail_test "backend must not be reported live"
+done_test
+
+# earlier_backend_attempt <behaviour> [image tag of :0]: an earlier attempt (cancelled) registered the backend image and
+# started deployment 7 from revision :0; this run finds the image live and follows that deployment.
+earlier_backend_attempt() {
+  local active="$MOCK_STATE/td/by-arn/cloudforge-staging-backend_1" earlier="$MOCK_STATE/deployments/7"
+  jq --arg d "$D_BACKEND" '.taskDefinition.containerDefinitions[0].image |= (split(":")[0] + "@" + $d)' \
+    "$active" >"$MOCK_STATE/backend-active"
+  # Revision :0, the one that attempt replaced, still runs the old image (or Terraform's placeholder).
+  jq --arg image "123456789012.dkr.ecr.ap-south-1.amazonaws.com/cloudforge-backend:${2:-$OLD_SHA}" \
+    '.taskDefinition.taskDefinitionArn |= sub(":1$"; ":0") | .taskDefinition.containerDefinitions[0].image = $image' \
+    "$MOCK_STATE/td/cloudforge-staging-backend.json" >"$MOCK_STATE/td/by-arn/cloudforge-staging-backend_0"
+  mv "$MOCK_STATE/backend-active" "$active"
+  in_ecr cloudforge-backend "$SHA" "$D_BACKEND"
+  mkdir -p "$earlier"
+  echo backend >"$earlier/service"; echo "$TD1-backend:1" >"$earlier/target"; echo "$TD1-backend:0" >"$earlier/source"
+  echo 0 >"$earlier/polls"; echo "$1" >"$earlier/behaviour"
+  echo "arn:aws:ecs:ap-south-1:123456789012:service-deployment/cloudforge-staging/backend/7" >"$MOCK_STATE/ecs/backend/deployment"
+}
+
+new_state; ecs_world; earlier_backend_attempt complete
+deploy "retry: rolling back an earlier attempt's finished deployment uses the revision ECS names" nonzero \
+  DEPLOY_MODE=automatic E2E_SUITE=full E2E_COMMAND='exit 3'
+expect_output "an earlier attempt replaced cloudforge-staging-backend:0, according to ECS"
+expect_no_call "--service backend --desired-count 0"
+expect_file "$MOCK_STATE/updates" "backend $TD1-backend:0"
+expect_output "↩️ backend is back on $TD1-backend:0"
+expect_output "↩️ frontend is back on $TD1-frontend:1"
+done_test
+
+# Production runs are manual: a re-run after a cancelled attempt must follow that attempt's deployment
+# (still baking), not start a second one whose "previous revision" would already be the new version.
+new_state; ecs_world; earlier_backend_attempt complete
+deploy "retry (manual): an interrupted attempt of this release that is still deploying is followed" 0
+expect_output "already switched by an earlier attempt"
+expect_no_call "update-service --cluster cloudforge-staging --service backend"
+expect_current backend "$TD1-backend:1"
+done_test
+
+new_state; ecs_world
+mkdir -p "$MOCK_STATE/deployments/7"
+echo backend >"$MOCK_STATE/deployments/7/service"; echo "$TD1-backend:1" >"$MOCK_STATE/deployments/7/target"
+echo "$TD1-backend:0" >"$MOCK_STATE/deployments/7/source"; echo 0 >"$MOCK_STATE/deployments/7/polls"
+echo bake-forever >"$MOCK_STATE/deployments/7/behaviour"
+echo "arn:aws:ecs:ap-south-1:123456789012:service-deployment/cloudforge-staging/backend/7" >"$MOCK_STATE/ecs/backend/deployment"
+deploy "preflight: a deployment of another version still running is refused before any change" nonzero
+expect_output "Deployment still running"
+expect_no_call "register-task-definition"
+expect_no_call "update-service"
+done_test
+
+new_state; ecs_world; earlier_backend_attempt complete; touch "$MOCK_STATE/deployments/7/no-source"
+deploy "retry: when ECS names no previous revision, the rollback says so instead of guessing" nonzero \
+  DEPLOY_MODE=automatic E2E_SUITE=full E2E_COMMAND='exit 3'
+expect_output "Previous revision unknown"
+expect_output "ECS did not name the revision it replaced"
+expect_no_call "update-service --cluster cloudforge-staging --service backend"
+expect_output "↩️ frontend is back on $TD1-frontend:1"
+done_test
+
+new_state; ecs_world; earlier_backend_attempt complete not-deployed-by-terraform
+deploy "retry: an earlier attempt's failed first release (source: Terraform's placeholder) goes back to 0 tasks" nonzero \
+  DEPLOY_MODE=automatic E2E_SUITE=full E2E_COMMAND='exit 3'
+expect_output "↩️ backend is back to 0 tasks"
+expect_file "$MOCK_STATE/scales" "backend 0"
+expect_no_call "update-service --cluster cloudforge-staging --service backend --task-definition"
 done_test
 
 # A new environment: Terraform created the services with 0 tasks, a placeholder image and the
