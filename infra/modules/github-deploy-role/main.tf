@@ -40,6 +40,11 @@ resource "aws_iam_role" "this" {
 
 data "aws_region" "current" {}
 
+locals {
+  # arn:…:service/<cluster>/<service> → arn:…:cluster/<cluster>
+  cluster_arns = distinct([for arn in var.ecs_service_arns : replace(arn, "/:service\\/([^/]+)\\/.*$/", ":cluster/$1")])
+}
+
 data "aws_iam_policy_document" "deploy" {
   statement {
     sid     = "StagingReleaseReceipts"
@@ -154,6 +159,37 @@ data "aws_iam_policy_document" "deploy" {
     sid       = "ReadDeploymentAlarms"
     actions   = ["cloudwatch:DescribeAlarms"]
     resources = var.deployment_alarm_arns
+  }
+
+  # After a release: the running tasks themselves (revision, resolved image digest, address) are the
+  # evidence, not the service settings. DescribeTasks is scoped to this cluster's tasks. ListTasks has
+  # no task-level resource (its resource type is container-instance, which Fargate has none of), so it
+  # is limited with the ecs:cluster condition key instead. Both from the AWS service authorization
+  # reference (servicereference.us-east-1.amazonaws.com/v1/ecs/ecs.json).
+  statement {
+    sid       = "ReadOwnTasks"
+    actions   = ["ecs:DescribeTasks"]
+    resources = [for c in local.cluster_arns : "${replace(c, ":cluster/", ":task/")}/*"]
+  }
+
+  statement {
+    sid       = "ListOwnTasks"
+    actions   = ["ecs:ListTasks"]
+    resources = ["*"]
+
+    condition {
+      test     = "ArnEquals"
+      variable = "ecs:cluster"
+      values   = local.cluster_arns
+    }
+  }
+
+  # Each task must be a healthy load balancer target. DescribeTargetHealth supports no resource-level
+  # permission (AWS service authorization reference: no resource types), so "*"; it is read-only.
+  statement {
+    sid       = "ReadTargetHealth"
+    actions   = ["elasticloadbalancing:DescribeTargetHealth"]
+    resources = ["*"]
   }
 
   # Registering a task definition hands its roles to ECS; only these roles, only to ECS tasks.

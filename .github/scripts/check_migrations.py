@@ -17,16 +17,20 @@ see in the pull request:
 
 Lock rules: a correct migration can still stop the previous version, which serves all traffic while the
 new backend migrates at startup. An added migration that touches a table it did not create itself must:
-  - first set SET LOCAL lock_timeout (Flyway runs each PostgreSQL migration in one transaction, so LOCAL
-    ends with it; a plain SET would stay on the pooled connection the application reuses). Without it, a
-    DDL statement waiting behind a long query makes every later query on that table wait behind it;
+  - first set SET LOCAL lock_timeout, above 0 and at most 10s (0 turns it off; the previous version's
+    queries can wait as long as the timeout). Flyway runs each PostgreSQL migration in one
+    transaction, so LOCAL ends with it; a plain SET would stay on the pooled connection the application
+    reuses. Without it, a DDL statement waiting behind a long query makes every later query on that
+    table wait behind it;
   - add FOREIGN KEY and CHECK constraints NOT VALID (VALIDATE CONSTRAINT in a later migration), instead
     of checking every row under the lock;
   - not add a column whose default is volatile (gen_random_uuid(), random(), clock_timestamp(), nextval,
     SERIAL) or GENERATED ... STORED, which rewrites the whole table; a constant or now() is instant;
   - not run VACUUM FULL, CLUSTER or REINDEX without CONCURRENTLY.
-CREATE INDEX without CONCURRENTLY on such a table only warns: it blocks writes while the index builds,
-harmless on small tables. A deliberate exception: -- migration-safety: lock <why it is acceptable>
+DROP INDEX / ALTER INDEX (not CONCURRENTLY), LOCK TABLE and REFRESH MATERIALIZED VIEW also need the
+lock_timeout. Warnings only: CREATE INDEX without CONCURRENTLY on such a table (blocks writes while the
+index builds, harmless on small tables), a refresh without CONCURRENTLY, a DO block (its statements are
+not checked), and UPDATE/DELETE without WHERE (one long transaction locking every row). A deliberate exception: -- migration-safety: lock <why it is acceptable>
 
 Revision range: EVENT_NAME, BASE_SHA/HEAD_SHA (pull_request) or PUSH_BEFORE/PUSH_AFTER (push), as for
 classify_changes.py. With no usable range (first push, manual run) nothing is checked.
@@ -95,7 +99,39 @@ REWRITING_DEFAULT = re.compile(
     r"\bDEFAULT\s+(GEN_RANDOM_UUID|UUID_GENERATE_V\d|RANDOM|CLOCK_TIMESTAMP|TIMEOFDAY|NEXTVAL)\s*\("
     r"|\b(SMALLSERIAL|SERIAL|BIGSERIAL|SERIAL2|SERIAL4|SERIAL8)\b"
     r"|\bGENERATED\s+ALWAYS\s+AS\s*\(.*\)\s*STORED\b")
+# Statements that lock something without naming a table this check can tie to the migration.
+INDEX_DDL = re.compile(r"^(DROP|ALTER)\s+INDEX\s+(CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?" + NAME)
+CREATED_INDEX = re.compile(r"^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?" + NAME + r"\s+ON\b")
+OTHER_LOCK = re.compile(r"^(LOCK\s+(TABLE\s+)?\S|REFRESH\s+MATERIALIZED\s+VIEW\s+(?!CONCURRENTLY\b))")
+UNBOUNDED_DML = re.compile(r"^(UPDATE\s+\S+(\s+(AS\s+)?\w+)?\s+SET\b|DELETE\s+FROM\s+\S+)(?!.*\bWHERE\b)")
 TABLE_REWRITE = re.compile(r"^(VACUUM\s+(\(.*\bFULL\b.*\)|FULL\b)|CLUSTER\b|REINDEX\s+(?!.*\bCONCURRENTLY\b))")
+
+
+MAX_LOCK_TIMEOUT_MS = 10_000
+# The raw statement (before statements() blanks string literals): SET LOCAL lock_timeout = '5s' / TO 5000
+LOCK_TIMEOUT_VALUE = re.compile(
+    r"\bSET\s+LOCAL\s+lock_timeout\s*(?:=|\bTO\b)\s*(?:'([^']*)'|([^\s;]+))", re.IGNORECASE)
+UNIT_MS = {"us": 0.001, "ms": 1, "s": 1000, "min": 60_000, "h": 3_600_000, "d": 86_400_000}
+
+
+def lock_timeout_errors(sql):
+    """Every SET LOCAL lock_timeout must be a real limit: > 0 (0 disables it) and at most 10 s."""
+    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
+    sql = re.sub(r"--[^\n]*", " ", sql)
+    errors = []
+    for match in LOCK_TIMEOUT_VALUE.finditer(sql):
+        raw = (match.group(1) if match.group(1) is not None else match.group(2)).strip()
+        parsed = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(us|ms|s|min|h|d)?", raw, re.IGNORECASE)
+        if not parsed:
+            errors.append(f"lock_timeout '{raw}' is not a PostgreSQL duration like '5s' or 5000")
+            continue
+        ms = float(parsed.group(1)) * UNIT_MS[(parsed.group(2) or "ms").lower()]
+        if ms <= 0:
+            errors.append(f"lock_timeout '{raw}' turns the timeout off: use a few seconds, e.g. '5s'")
+        elif ms > MAX_LOCK_TIMEOUT_MS:
+            errors.append(f"lock_timeout '{raw}' is longer than 10s: the previous version's queries on the "
+                          "table can wait that long")
+    return errors
 
 
 def table_of(match):
@@ -105,8 +141,8 @@ def table_of(match):
 
 def lock_problems(sql):
     """(errors, warnings): how this migration could block the previous version's queries."""
-    errors, warnings = [], []
-    created, timeout = set(), False
+    errors, warnings = lock_timeout_errors(sql), []
+    created, created_indexes, timeout = set(), set(), False
     for statement in statements(sql):
         if LOCK_TIMEOUT.search(statement):
             timeout = True
@@ -117,6 +153,24 @@ def lock_problems(sql):
             continue
         if match := CREATED_TABLE.search(statement):
             created.add(table_of(match))
+            continue
+        if re.match(r"^DO\b", statement):
+            warnings.append("runs a DO block: the statements inside it are not checked, review its locks by hand")
+            continue
+        if UNBOUNDED_DML.search(statement):
+            warnings.append("changes every row of a table in one transaction, locking them all until it ends: "
+                            f"update in batches if the table is large: {statement[:120]}")
+            continue
+        if match := CREATED_INDEX.search(statement):
+            created_indexes.add(table_of(match))  # no continue: its table is checked below
+        index_ddl = INDEX_DDL.search(statement)
+        if (index_ddl and not index_ddl.group(2) and table_of(index_ddl) not in created_indexes) \
+                or OTHER_LOCK.search(statement):
+            if not timeout:
+                errors.append("takes a lock the previous version's queries wait for, without SET LOCAL "
+                              f"lock_timeout before it: {statement[:120]}")
+            if statement.startswith("REFRESH"):
+                warnings.append(f"refreshes without CONCURRENTLY, blocking reads of the view: {statement[:120]}")
             continue
         if TABLE_REWRITE.search(statement):
             errors.append(f"rewrites or locks a whole table while the previous version serves it: {statement[:120]}")

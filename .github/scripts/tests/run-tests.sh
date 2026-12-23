@@ -68,7 +68,13 @@ case "$1 $2" in
     fi
     # ecs/<svc>/strategy (default BLUE_GREEN), bake (minutes, default 0), alarms-off (no rollback alarm),
     # desired (desiredCount, default 1), tag (the DesiredCount tag Terraform sets, default 1; no-tag:
-    # none). Tags come back only with --include TAGS, like ECS.
+    # none). Tags come back only with --include TAGS, like ECS. runningCount follows desiredCount at
+    # once, unless drain (N: one task keeps running for N more describes) or stuck (never stops).
+    running=$(cat "$d/desired" 2>/dev/null || echo 1)
+    if [[ -f "$d/stuck" ]]; then running=1
+    elif [[ "$running" == 0 && -s "$d/drain" && "$(cat "$d/drain")" -gt 0 ]]; then
+      running=$((running > 0 ? running : 1)); echo $(($(cat "$d/drain") - 1)) >"$d/drain"
+    fi
     # Like ECS, the deployment update-service started shows up a moment later: the first describe
     # after update-service (ecs/<svc>/lag, or ecs/<svc>/never-recorded for every describe) still
     # shows the earlier one.
@@ -79,10 +85,13 @@ case "$1 $2" in
       --arg strategy "$(cat "$d/strategy" 2>/dev/null || echo BLUE_GREEN)" \
       --arg bake "$(cat "$d/bake" 2>/dev/null || echo 0)" --arg svc "$svc" \
       --argjson alarm "$([[ -f "$d/alarms-off" ]] && echo false || echo true)" \
-      --argjson desired "$(cat "$d/desired" 2>/dev/null || echo 1)" \
+      --argjson desired "$(cat "$d/desired" 2>/dev/null || echo 1)" --argjson running "$running" \
       --arg tag "$(cat "$d/tag" 2>/dev/null || echo 1)" \
       --argjson tags "$([[ "$(arg --include "$@")" == TAGS && ! -f "$d/no-tag" ]] && echo true || echo false)" \
       '{failures: [], services: [{status: "ACTIVE", taskDefinition: $td, desiredCount: $desired,
+        runningCount: $running, pendingCount: 0,
+        loadBalancers: [{targetGroupArn: "arn:aws:elasticloadbalancing:ap-south-1:123456789012:targetgroup/tg-\($svc)-a/1",
+          advancedConfiguration: {alternateTargetGroupArn: "arn:aws:elasticloadbalancing:ap-south-1:123456789012:targetgroup/tg-\($svc)-b/2"}}],
         deploymentConfiguration: {strategy: $strategy, bakeTimeInMinutes: $bake,
           alarms: {alarmNames: ["cloudforge-staging-\($svc)-deployment-5xx"], enable: $alarm, rollback: $alarm}},
         currentServiceDeployment: (if $dep == "" then null else $dep end)}
@@ -150,9 +159,42 @@ case "$1 $2" in
     jq -c . <<<"$input" >"$S/registered-$family.json"
     out=$(jq --arg arn "$arn" '{taskDefinition: (del(.tags) + {taskDefinitionArn: $arn})}' <<<"$input")
     mkdir -p "$S/td/by-arn"; echo "$out" >"$S/td/by-arn/${family}_$n"; echo "$out" ;;
+  "ecs list-tasks")
+    # One task per desired count, named <svc>-<i>.
+    svc=$(arg --service-name "$@")
+    jq -n --argjson n "$(cat "$S/ecs/$svc/desired" 2>/dev/null || echo 1)" --arg svc "$svc" \
+      '[range($n) | "arn:aws:ecs:ap-south-1:123456789012:task/cloudforge-staging/\($svc)-\(.)"]' ;;
+  "ecs describe-tasks")
+    # The tasks run the service's current revision, with the digest its image names (ECS resolves a
+    # tag to a digest the same way). ecs/<svc>/wrong-digest: the tasks report another digest.
+    tasks=(); collect=0
+    for a in "${@:3}"; do
+      case "$a" in --tasks) collect=1 ;; --*) collect=0 ;; *) ((collect)) && tasks+=("$a") ;; esac
+    done
+    svc=$(basename "${tasks[0]}"); svc="${svc%-*}"; d="$S/ecs/$svc"; td=$(cat "$d/current")
+    image=$(jq -r --arg c "$svc" '.taskDefinition.containerDefinitions[] | select(.name == $c) | .image' \
+      "$S/td/by-arn/$(basename "$td" | tr ':' '_')")
+    if [[ "$image" == *@* ]]; then digest="${image##*@}"; else digest="sha256:$(printf '%064d' 8)"; fi
+    [[ -f "$d/wrong-digest" ]] && digest="sha256:$(printf '%064d' 9)"
+    printf '%s\n' "${tasks[@]}" | jq -R . | jq -s --arg td "$td" --arg svc "$svc" --arg digest "$digest" \
+      '{failures: [], tasks: [to_entries[] | {taskArn: .value, lastStatus: "RUNNING", taskDefinitionArn: $td,
+        containers: [{name: $svc, imageDigest: $digest}, {name: "log-router", imageDigest: "sha256:x"}],
+        attachments: [{details: [{name: "privateIPv4Address", value: "10.0.0.\(.key + 1)"}]}]}]}' ;;
+  "elbv2 describe-target-health")
+    # Prints what --query ...healthy...Target.Id --output text prints: the healthy task addresses.
+    # Only target group "a" holds the tasks; ecs/<svc>/unhealthy: none of them is healthy.
+    tg=$(arg --target-group-arn "$@"); name=$(cut -d/ -f2 <<<"$tg"); svc="${name#tg-}"; svc="${svc%-*}"
+    if [[ "$name" == *-a && ! -f "$S/ecs/$svc/unhealthy" ]]; then
+      n=$(cat "$S/ecs/$svc/desired" 2>/dev/null || echo 1)
+      for ((i = 1; i <= n; i++)); do printf '10.0.0.%s\t' "$i"; done | sed 's/\t$//'; echo
+    else
+      echo
+    fi ;;
   "ecs update-service")
     svc=$(arg --service "$@"); td=$(arg --task-definition "$@"); count=$(arg --desired-count "$@")
     if [[ -n "$count" ]]; then echo "$count" >"$S/ecs/$svc/desired"; echo "$svc $count" >>"$S/scales"; fi
+    # drain-on-stop (N): scaling to 0 leaves one task stopping for N more describes.
+    if [[ "$count" == 0 && -f "$S/ecs/$svc/drain-on-stop" ]]; then mv "$S/ecs/$svc/drain-on-stop" "$S/ecs/$svc/drain"; fi
     # Only the task count changed: no new deployment.
     if [[ -z "$td" ]]; then echo "$svc"; exit 0; fi
     echo "$svc $td" >>"$S/updates"
@@ -525,7 +567,7 @@ expect_file "$MOCK_STATE/calls" "curl GET https://app.example/version.json"
 expect_file "$MOCK_STATE/calls" "curl GET https://app.example/assets/index-Ab12_c.js"
 expect_file "$GITHUB_STEP_SUMMARY" "both versions = \`$SHA\`"
 expect_file "$GITHUB_STEP_SUMMARY" "no smoke-test user"
-expect_file "$GITHUB_STEP_SUMMARY" "both services run the verified digests"
+expect_file "$GITHUB_STEP_SUMMARY" "every task runs the verified digest and is a healthy load balancer target"
 expect_file "$GITHUB_STEP_SUMMARY" "✅ live, bake time passed"
 expect_no_call "stop-service-deployment"
 # The public check runs while BOTH are baking: after the frontend switched, before any finished.
@@ -627,6 +669,23 @@ deploy "end-to-end: the journeys run during the bake with this commit and the pu
   E2E_COMMAND='[[ "$EXPECTED_REVISION" == '"$SHA"' && "$APP_URL" == https://app.example && -z "${AWS_SESSION_TOKEN:-}" ]] && echo journeys-ran'
 expect_output "journeys-ran"
 expect_file "$GITHUB_STEP_SUMMARY" "journeys passed"
+# Only a staging release that passed the full journeys qualifies for production (deploy.yml).
+expect_file "$GITHUB_OUTPUT" "e2e_suite=full"
+[[ -z "$current" ]] || ! grep -qF "the full journeys did not run" "$GITHUB_STEP_SUMMARY" || fail_test "a full pass must not warn"
+done_test
+
+new_state; ecs_world
+deploy "end-to-end: staging with only the read-only journeys does not qualify for production" 0 \
+  E2E_SUITE=limited E2E_COMMAND=true
+expect_file "$GITHUB_OUTPUT" "e2e_suite=limited"
+[[ -z "$current" ]] || ! grep -qF "e2e_suite=full" "$GITHUB_OUTPUT" || fail_test "limited reported as full"
+expect_file "$GITHUB_STEP_SUMMARY" "the full journeys did not run (E2E_SUITE=limited): this release cannot be promoted"
+done_test
+
+new_state; ecs_world
+deploy "end-to-end: staging without journeys does not qualify for production" 0
+[[ -z "$current" ]] || ! grep -qF "e2e_suite=" "$GITHUB_OUTPUT" || fail_test "no journeys, but an e2e_suite output"
+expect_file "$GITHUB_STEP_SUMMARY" "the full journeys did not run (E2E_SUITE=none): this release cannot be promoted"
 done_test
 
 new_state; ecs_world
@@ -840,6 +899,35 @@ expect_no_call "register-task-definition"
 expect_no_call "update-service"
 done_test
 
+new_state; ecs_world; touch "$MOCK_STATE/ecs/frontend/wrong-digest"
+deploy "confirm: tasks that report another image digest than the verified one fail the release" nonzero \
+  DEPLOY_ROLLOUT_TIMEOUT=3
+expect_output "frontend tasks not confirmed::tasks not on the verified release"
+expect_output "↩️ frontend is back on $TD1-frontend:1"
+done_test
+
+new_state; ecs_world; touch "$MOCK_STATE/ecs/backend/unhealthy"
+deploy "confirm: a task that is not a healthy load balancer target fails the release" nonzero DEPLOY_ROLLOUT_TIMEOUT=3
+expect_output "10.0.0.1 is not a healthy target"
+done_test
+
+new_state; ecs_world
+deploy "confirm: every task runs the verified digest and is a healthy target" 0
+expect_output "✅ backend: 1 tasks run the verified digest and are healthy targets"
+expect_file "$GITHUB_STEP_SUMMARY" "every task runs the verified digest and is a healthy load balancer target"
+done_test
+
+# Ownership: this commit was released earlier and its deployment finished long ago. A re-run whose
+# check fails must not roll back that release: this run did not make it.
+new_state; ecs_world; earlier_backend_attempt complete; echo 5 >"$MOCK_STATE/deployments/7/polls"
+deploy "retry: a finished deployment of an earlier release is not owned, so never rolled back" nonzero \
+  DEPLOY_MODE=automatic E2E_SUITE=full E2E_COMMAND='exit 3'
+expect_file "$GITHUB_STEP_SUMMARY" "| backend | \`$SHA\` | \`$D_BACKEND\` | already live |"
+expect_no_call "update-service --cluster cloudforge-staging --service backend"
+expect_no_call "describe-service-revisions"
+expect_output "↩️ frontend is back on $TD1-frontend:1"
+done_test
+
 new_state; ecs_world; earlier_backend_attempt complete; touch "$MOCK_STATE/deployments/7/no-source"
 deploy "retry: when ECS names no previous revision, the rollback says so instead of guessing" nonzero \
   DEPLOY_MODE=automatic E2E_SUITE=full E2E_COMMAND='exit 3'
@@ -881,6 +969,21 @@ expect_output "↩️ backend is back to 0 tasks"
 expect_file "$MOCK_STATE/ecs/backend/desired" "0"
 expect_file "$MOCK_STATE/ecs/frontend/desired" "0"
 expect_no_call "update-service --cluster cloudforge-staging --service backend --task-definition $TD1-backend:1"
+done_test
+
+new_state; first_release_world
+echo rollback >"$MOCK_STATE/ecs/frontend/behaviour"; echo 2 >"$MOCK_STATE/ecs/backend/drain-on-stop"
+deploy "first release: the rollback waits until the tasks have really stopped" nonzero
+expect_output "backend: stopping the first release (1 running, 0 pending)"
+expect_output "↩️ backend is back to 0 tasks"
+done_test
+
+new_state; first_release_world
+echo rollback >"$MOCK_STATE/ecs/frontend/behaviour"; touch "$MOCK_STATE/ecs/backend/stuck"
+deploy "first release: tasks that never stop make the rollback incomplete, not done" nonzero DEPLOY_ROLLOUT_TIMEOUT=2
+expect_output "Rollback of backend incomplete"
+expect_output "tasks were still running or pending"
+expect_output "↩️ frontend is back to 0 tasks"
 done_test
 
 new_state; ecs_world; echo 2 >"$MOCK_STATE/ecs/backend/tag"

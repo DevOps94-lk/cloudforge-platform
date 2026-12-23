@@ -84,6 +84,35 @@ class LockRulesTest(unittest.TestCase):
             with self.subTest(sql=sql):
                 self.assertNotEqual(self.errors(sql), [])
 
+    def test_lock_timeout_values(self):
+        for value, ok in [("'5s'", True), ("'5000ms'", True), ("5000", True), ("'10s'", True), ("TO '2s'", True),
+                          ("'0'", False), ("0", False), ("'11s'", False), ("'1min'", False), ("'2h'", False),
+                          ("'soon'", False), ("'0.5us'", True)]:
+            sep = " " if value.startswith("TO") else " = "
+            sql = f"SET LOCAL lock_timeout{sep}{value}; ALTER TABLE a ADD COLUMN n INT;"
+            with self.subTest(value=value):
+                self.assertEqual(self.errors(sql) == [], ok, self.errors(sql))
+
+    def test_other_locking_statements(self):
+        for sql, want in [
+            ("DROP INDEX ix_a;", "error"),
+            ("ALTER INDEX ix_a SET TABLESPACE t;", "error"),
+            ("LOCK TABLE a IN ACCESS EXCLUSIVE MODE;", "error"),
+            ("SET LOCAL lock_timeout = '5s'; DROP INDEX ix_a;", "ok"),
+            ("DROP INDEX CONCURRENTLY ix_a;", "ok"),
+            ("CREATE TABLE b (id INT); CREATE INDEX ix_b ON b (id); DROP INDEX ix_b;", "ok"),
+            ("SET LOCAL lock_timeout = '5s'; REFRESH MATERIALIZED VIEW mv;", "warning"),
+            ("REFRESH MATERIALIZED VIEW CONCURRENTLY mv;", "ok"),
+            ("DO $$ BEGIN EXECUTE 'ALTER TABLE a ADD COLUMN x INT'; END $$;", "warning"),
+            ("UPDATE a SET n = 0;", "warning"),
+            ("DELETE FROM a;", "warning"),
+            ("UPDATE a SET n = 0 WHERE id < 100;", "ok"),
+        ]:
+            errors, warnings = check_migrations.lock_problems(sql)
+            got = "error" if errors else "warning" if warnings else "ok"
+            with self.subTest(sql=sql):
+                self.assertEqual(got, want, (errors, warnings))
+
     def test_index_on_an_existing_table_warns(self):
         errors, warnings = check_migrations.lock_problems("SET LOCAL lock_timeout = '5s'; CREATE INDEX ix_a ON a (b);")
         self.assertEqual(errors, [])

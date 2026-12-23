@@ -182,7 +182,7 @@ jobs:
       - name: Record the image pair that passed staging
         if: >-
           inputs.environment == 'staging' && steps.rollout.outputs.superseded != 'true'
-          && steps.rollout.outputs.signed_in == 'true'
+          && steps.rollout.outputs.signed_in == 'true' && steps.rollout.outputs.e2e_suite == 'full'
         env:
           IMAGE_TAG: ${{ inputs.image_tag }}
           BACKEND: ${{ steps.verify.outputs.backend-digest }}

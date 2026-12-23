@@ -25,7 +25,8 @@
 #                 default 600) moves traffic back like a failed release check.
 #   E2E_SUITE     which journeys E2E_COMMAND runs: full (staging only: writes requests with the E2E
 #                 accounts) or limited (read-only). Production requires limited, so it never runs the
-#                 write journeys and is never released without the read-only ones.
+#                 write journeys and is never released without the read-only ones. A staging release
+#                 qualifies for production only after full (output e2e_suite, used by deploy.yml).
 #   DEPLOY_TIME_BUDGET (seconds this script may use, default 3000: the credentials last 3600 and the
 #   steps before this one need some), DEPLOY_RECOVERY_RESERVE (seconds of that budget kept for moving
 #   traffic back, default 900), DEPLOY_ROLLOUT_TIMEOUT (seconds until traffic must be on the new
@@ -360,9 +361,13 @@ start_component() {
   if [[ -n "${busy[$component]:-}" || ( "$mode" == automatic && "${previous_count[$component]}" != 0 ) ]]; then
     if runs_this_release "$component" "$service"; then
       arn=$(jq -r '.currentServiceDeployment // empty' <<<"$service")
-      if [[ -n "$arn" ]]; then
-        # An earlier attempt started it. It may still be baking and roll back: follow it to the end
-        # like our own (finish_component), but its previous revision is unknown to this run.
+      # Ownership: only a deployment that had not ended when this run started (busy) belongs to an
+      # interrupted attempt of this release, and only that one may be rolled back by this run. A
+      # deployment that already finished (this commit released earlier, possibly long ago) is not
+      # touched: a failed check then fails the run without reverting a release it did not make.
+      if [[ -n "$arn" && -n "${busy[$component]:-}" ]]; then
+        # It may still be baking and roll back: follow it to the end like our own (finish_component);
+        # its previous revision comes from ECS if a rollback is needed (recover_previous).
         track "$component" "$arn" ""
         wait_for "$component" "$arn" traffic "$(forward_limit "$rollout_timeout")" || return $?
         echo "🟢 $component: already switched by an earlier attempt; following $arn to the end"
@@ -559,8 +564,65 @@ confirm_running() {
       echo "::error title=Unexpected image running::$cluster/$component runs '$image' ($td), not the verified $registry/cloudforge-$component@${digest[$component]}." >&2
       return 1
     fi
+    confirm_tasks "$component" "$td" "$count" || return 1
   done
-  echo "| running images | | | ✅ both services run the verified digests |" >>"$summary"
+  echo "| running tasks | | | ✅ every task runs the verified digest and is a healthy load balancer target |" >>"$summary"
+}
+
+# confirm_tasks <component> <task-definition> <desired>: the configuration is not the evidence, the
+# tasks are. Every running task must be on that revision with the verified image digest (as ECS
+# resolved it for the task), none pending, exactly <desired> of them, and each a healthy target of
+# the service's load balancer. Retried briefly: ECS and the ALB report with a few seconds' delay.
+confirm_tasks() {
+  local component="$1" td="$2" desired="$3" deadline service arns tasks wrong ips ip groups group healthy problem
+  deadline=$((SECONDS + $(forward_limit $((rollout_timeout < 120 ? rollout_timeout : 120)))))
+  while :; do
+    problem=""
+    service=$(describe_service "$component") || return 1
+    if ! jq -e --argjson n "$desired" '.runningCount == $n and (.pendingCount // 0) == 0' >/dev/null <<<"$service"; then
+      problem=$(jq -r --argjson n "$desired" '"\(.runningCount) running, \(.pendingCount // 0) pending, \($n) wanted"' <<<"$service")
+    else
+      arns=$(aws_call "list-tasks $cluster/$component" ecs list-tasks --cluster "$cluster" --service-name "$component" \
+        --desired-status RUNNING --query 'taskArns' --output json) || return 1
+      mapfile -t arns < <(jq -r '.[]' <<<"$arns")
+      if ((${#arns[@]} != desired)); then
+        problem="${#arns[@]} tasks listed, $desired wanted"
+      else
+        tasks=$(aws_call "describe-tasks $cluster/$component" ecs describe-tasks --cluster "$cluster" \
+          --tasks "${arns[@]}" --output json) || return 1
+        wrong=$(jq -r --arg name "$component" --arg digest "${digest[$component]}" --arg td "$td" '
+            [.tasks[] | select(.lastStatus != "RUNNING" or .taskDefinitionArn != $td
+              or ([.containers[] | select(.name == $name) | .imageDigest] != [$digest]))
+             | "\(.taskArn | split("/") | last) (\(.lastStatus), \(.taskDefinitionArn | split("/") | last), \([.containers[] | select(.name == $name) | .imageDigest // "no digest"] | join(" ")))"]
+            | join(", ")' <<<"$tasks") || return 1
+        mapfile -t ips < <(jq -r '.tasks[].attachments[]?.details[]? | select(.name == "privateIPv4Address") | .value' <<<"$tasks")
+        # ECS alternates the two target groups between releases: the live tasks may be in either.
+        mapfile -t groups < <(jq -r '.loadBalancers[] | .targetGroupArn, (.advancedConfiguration.alternateTargetGroupArn // empty)' <<<"$service" | sort -u)
+        healthy=""
+        for group in "${groups[@]}"; do
+          healthy+=$(aws_call "describe-target-health" elbv2 describe-target-health --target-group-arn "$group" \
+            --query "TargetHealthDescriptions[?TargetHealth.State=='healthy'].Target.Id" --output text) || return 1
+          healthy+=$'\t'
+        done
+        if [[ -n "$wrong" ]]; then
+          problem="tasks not on the verified release: $wrong"
+        elif ((${#ips[@]} != desired)); then
+          problem="${#ips[@]} task addresses found, $desired wanted"
+        else
+          for ip in "${ips[@]}"; do
+            [[ $'\t'"$healthy"$'\t' == *[[:space:]]"$ip"[[:space:]]* ]] || problem+="${problem:+, }$ip is not a healthy target"
+          done
+        fi
+      fi
+    fi
+    [[ -n "$problem" ]] || { echo "✅ $component: $desired tasks run the verified digest and are healthy targets"; return 0; }
+    if ((SECONDS >= deadline)); then
+      echo "::error title=$component tasks not confirmed::$problem" >&2
+      return 1
+    fi
+    echo "  $component: waiting for the tasks ($problem)"
+    sleep "$poll_interval"
+  done
 }
 
 # rollback: move every tracked service back to the revision it ran before, newest first, and check
@@ -669,25 +731,44 @@ recover_previous() {
   fi
 }
 
+# wait_for_no_tasks <component>: until the service runs and starts no task (recovery time budget).
+wait_for_no_tasks() {
+  local component="$1" deadline service counts
+  deadline=$((SECONDS + $(recovery_limit "$rollout_timeout")))
+  while :; do
+    service=$(describe_service "$component") || return 1
+    counts=$(jq -r '"\(.runningCount // 0) running, \(.pendingCount // 0) pending"' <<<"$service") || return 1
+    [[ "$counts" == "0 running, 0 pending" ]] && return 0
+    ((SECONDS < deadline)) || { echo "::warning title=$component tasks still running::$counts" >&2; return 1; }
+    echo "  $component: stopping the first release ($counts)"
+    sleep "$poll_interval"
+  done
+}
+
 # rollback_first_release <component>: before this run the service ran 0 tasks (a new environment),
 # and its previous revision is Terraform's placeholder, whose image does not exist: redeploying it
 # can never become healthy. Going back means 0 tasks again, which also ends whatever the new
 # deployment still runs.
 rollback_first_release() {
-  local component="$1" service count="" rc=0
+  local component="$1" service count="" rc=0 note=""
   aws_call "update-service $cluster/$component (rollback to 0 tasks)" ecs update-service --cluster "$cluster" \
     --service "$component" --desired-count 0 --output text --query 'service.serviceName' >/dev/null || rc=1
   if [[ "$rc" -eq 0 ]] && service=$(describe_service "$component"); then
     count=$(jq -r '.desiredCount' <<<"$service") || count=""
-    [[ "$count" == 0 ]] || rc=1
+    [[ "$count" == 0 ]] || { rc=1; note="its desired count is still ${count:-unknown}"; }
   else
     rc=1
+  fi
+  # The setting is not enough: the release only counts as stopped once ECS has no task left.
+  if [[ "$rc" -eq 0 ]] && ! wait_for_no_tasks "$component"; then
+    rc=1
+    note="its desired count is 0, but tasks were still running or pending"
   fi
   if [[ "$rc" -eq 0 ]]; then
     echo "↩️ $component is back to 0 tasks (first release: nothing ran before it)"
     echo "| $component | previous | 0 tasks | ↩️ first release stopped |" >>"$summary"
   else
-    echo "::error title=Rollback of $component incomplete::Could not set the first release back to 0 tasks${count:+ (desired count: $count)}. Set the service's desired count to 0 by hand (ECS console → service → Update)."
+    echo "::error title=Rollback of $component incomplete::Could not stop the first release${note:+ ($note)}. Set the service's desired count to 0 by hand (ECS console → service → Update) and check that its tasks stop."
     echo "| $component | previous | 0 tasks | ❌ rollback incomplete |" >>"$summary"
   fi
 }
@@ -744,7 +825,15 @@ done
 confirm_running || fail "running images"
 
 # Only a release whose check included the signed-in user may be promoted (deploy.yml records the
-# staging receipt only with this output).
+# staging receipt only with this output) ...
 if [[ -n "$smoke_email" ]]; then
   echo "signed_in=true" >>"${GITHUB_OUTPUT:-/dev/null}"
+fi
+# ... and, on staging, only one that also passed the full end-to-end journeys. The read-only suite
+# alone (a new staging before its fixtures exist) does not qualify a release for production.
+if [[ -n "$e2e_command" ]]; then
+  echo "e2e_suite=$e2e_suite" >>"${GITHUB_OUTPUT:-/dev/null}"
+fi
+if [[ "$environment" == staging && ( -z "$e2e_command" || "$e2e_suite" != full ) ]]; then
+  echo "| end-to-end | | | ⚠️ the full journeys did not run (E2E_SUITE=${e2e_suite:-none}): this release cannot be promoted |" >>"$summary"
 fi
