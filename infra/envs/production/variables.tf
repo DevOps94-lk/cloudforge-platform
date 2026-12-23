@@ -28,3 +28,11 @@ variable "bootstrap_admin_email" {
   type    = string
   default = null
 }
+
+# Keep true for a real production. Set false in terraform.tfvars only for a short-lived test
+# production that must be destroyable: it removes ALB and RDS deletion protection, the final database
+# snapshot and the 30-day secret recovery window.
+variable "deletion_protection" {
+  type    = bool
+  default = true
+}
