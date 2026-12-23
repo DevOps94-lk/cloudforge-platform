@@ -23,6 +23,9 @@
 #                 check while the previous version is still on standby. It gets APP_URL and
 #                 EXPECTED_REVISION (this commit); a failure or timeout (DEPLOY_E2E_TIMEOUT, seconds,
 #                 default 600) moves traffic back like a failed release check.
+#   E2E_SUITE     which journeys E2E_COMMAND runs: full (staging only: writes requests with the E2E
+#                 accounts) or limited (read-only). Production requires limited, so it never runs the
+#                 write journeys and is never released without the read-only ones.
 #   DEPLOY_TIME_BUDGET (seconds this script may use, default 3000: the credentials last 3600 and the
 #   steps before this one need some), DEPLOY_RECOVERY_RESERVE (seconds of that budget kept for moving
 #   traffic back, default 900), DEPLOY_ROLLOUT_TIMEOUT (seconds until traffic must be on the new
@@ -68,6 +71,19 @@ time_budget="${DEPLOY_TIME_BUDGET:-3000}"
 recovery_reserve="${DEPLOY_RECOVERY_RESERVE:-900}"
 e2e_command="${E2E_COMMAND:-}"
 e2e_timeout="${DEPLOY_E2E_TIMEOUT:-600}"
+e2e_suite="${E2E_SUITE:-}"
+case "$e2e_suite" in
+  "" | full | limited) ;;
+  *) echo "::error::E2E_SUITE must be full, limited or empty, got: $e2e_suite"; exit 1 ;;
+esac
+if [[ -n "$e2e_command" && -z "$e2e_suite" ]]; then
+  echo "::error::E2E_COMMAND is set but E2E_SUITE is not: say which journeys run (full or limited)."
+  exit 1
+fi
+if [[ "$environment" == production && ( -z "$e2e_command" || "$e2e_suite" != limited ) ]]; then
+  echo "::error::Production runs exactly the read-only end-to-end journeys: set E2E_SUITE=limited (the full suite writes data). Got: '${e2e_suite:-none}'."
+  exit 1
+fi
 for value in "$rollout_timeout" "$poll_interval" "$url_retry_delay" "$time_budget" "$recovery_reserve" "$e2e_timeout"; do
   [[ "$value" =~ ^[0-9]+$ ]] || { echo "::error::Deployment timings must be whole seconds, got: $value"; exit 1; }
 done

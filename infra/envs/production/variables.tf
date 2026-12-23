@@ -29,10 +29,23 @@ variable "bootstrap_admin_email" {
   default = null
 }
 
-# Keep true for a real production. Set false in terraform.tfvars only for a short-lived test
-# production that must be destroyable: it removes ALB and RDS deletion protection, the final database
-# snapshot and the 30-day secret recovery window.
+# Safeguards of a real production: keep the defaults. Only a short-lived test production that must
+# be destroyable sets them in terraform.tfvars (see terraform.tfvars.example). Each one is separate:
+# for example, keep the final snapshot while turning deletion protection off to decommission.
 variable "deletion_protection" {
-  type    = bool
-  default = true
+  description = "Refuse to delete the database and the load balancer."
+  type        = bool
+  default     = true
+}
+
+variable "database_final_snapshot" {
+  description = "Take a final database snapshot when the database is deleted."
+  type        = bool
+  default     = true
+}
+
+variable "secret_recovery_window_days" {
+  description = "Days deleted secrets can be restored (0: delete at once, so the environment can be recreated right away)."
+  type        = number
+  default     = 30
 }

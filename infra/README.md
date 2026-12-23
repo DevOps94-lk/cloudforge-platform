@@ -39,6 +39,15 @@ Browser ─HTTPS─► CloudFront + WAF ─VPC origin─► internal ALB ─┬�
 - **Hardened containers:** read-only root filesystem, all Linux capabilities dropped, non-root users.
 - **Immutable images:** ECR tags can't be overwritten, so a commit SHA always means the same tested image.
 - **Recoverable state:** the state bucket is versioned, KMS-encrypted with rotation, TLS-only and locked with S3-native locking.
+- **Three separate safeguards against deleting an environment** (module `environment`), each on by default:
+
+  | Variable | Protects | Staging | Production (default) |
+  |---|---|---|---|
+  | `deletion_protection` | RDS and ALB refuse deletion | `false` | `true` |
+  | `database_final_snapshot` | A last DB snapshot on delete (name with a random suffix, so a later environment of the same name doesn't collide) | `false` | `true` |
+  | `secret_recovery_window_days` | Deleted secrets stay restorable | `0` | `30` |
+
+  Turning one off never turns off another: to decommission production, disable deletion protection and still keep the final snapshot. A short-lived **test** production may set all three off in its own `terraform.tfvars` (see the example file).
 
 Accepted findings, each with a reason and an expiry date, are in [`.trivyignore.yaml`](../.trivyignore.yaml): HTTP between CloudFront and the internal ALB, and HTTPS egress from the tasks.
 

@@ -67,7 +67,24 @@ variable "backup_retention_days" {
 }
 
 variable "deletion_protection" {
-  description = "Protect against deletion and keep a final snapshot. Turn on for production."
+  description = "Refuse to delete the instance (RDS deletion protection). Turn on for production."
   type        = bool
   default     = true
+}
+
+variable "final_snapshot" {
+  description = "Take a final snapshot when the instance is deleted."
+  type        = bool
+  default     = true
+}
+
+variable "secret_recovery_window_days" {
+  description = "Days a deleted password secret can be restored (0: delete at once, or 7-30)."
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = var.secret_recovery_window_days == 0 || (var.secret_recovery_window_days >= 7 && var.secret_recovery_window_days <= 30)
+    error_message = "secret_recovery_window_days must be 0 or between 7 and 30 (Secrets Manager limits)."
+  }
 }

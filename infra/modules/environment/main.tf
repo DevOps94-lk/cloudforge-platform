@@ -77,7 +77,10 @@ module "database" {
   instance_class           = var.database_instance_class
   multi_az                 = var.database_multi_az
   backup_retention_days    = var.database_backup_retention_days
-  deletion_protection      = var.deletion_protection
+
+  deletion_protection         = var.deletion_protection
+  final_snapshot              = var.database_final_snapshot
+  secret_recovery_window_days = var.secret_recovery_window_days
 }
 
 module "app" {
@@ -113,7 +116,7 @@ module "app" {
   mock_provisioning_worker    = var.mock_provisioning_worker
   log_retention_days          = var.log_retention_days
   deletion_protection         = var.deletion_protection
-  secret_recovery_window_days = var.deletion_protection ? 30 : 0
+  secret_recovery_window_days = var.secret_recovery_window_days
 }
 
 module "deploy_role" {

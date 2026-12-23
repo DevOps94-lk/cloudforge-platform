@@ -604,21 +604,22 @@ done_test
 new_state; ecs_world
 # shellcheck disable=SC2016 # the command text is expanded later, inside the deploy script
 deploy "end-to-end: the journeys run during the bake with this commit and the public URL" 0 \
-  AWS_SESSION_TOKEN=secret-session \
+  AWS_SESSION_TOKEN=secret-session E2E_SUITE=full \
   E2E_COMMAND='[[ "$EXPECTED_REVISION" == '"$SHA"' && "$APP_URL" == https://app.example && -z "${AWS_SESSION_TOKEN:-}" ]] && echo journeys-ran'
 expect_output "journeys-ran"
 expect_file "$GITHUB_STEP_SUMMARY" "journeys passed"
 done_test
 
 new_state; ecs_world
-deploy "end-to-end: a failing journey moves both services back" nonzero E2E_COMMAND='exit 3'
+deploy "end-to-end: a failing journey moves both services back" nonzero E2E_SUITE=full E2E_COMMAND='exit 3'
 expect_output "End-to-end tests failed"
 expect_output "↩️ backend is back on $TD1-backend:1"
 expect_output "↩️ frontend is back on $TD1-frontend:1"
 done_test
 
 new_state; ecs_world
-deploy "end-to-end: journeys that hang are stopped and rolled back" nonzero E2E_COMMAND='sleep 30' DEPLOY_E2E_TIMEOUT=1
+deploy "end-to-end: journeys that hang are stopped and rolled back" nonzero E2E_SUITE=full E2E_COMMAND='sleep 30' \
+  DEPLOY_E2E_TIMEOUT=1
 expect_output "End-to-end tests timed out"
 expect_output "↩️ backend is back on $TD1-backend:1"
 done_test
@@ -642,8 +643,41 @@ done_test
 
 new_state; ecs_world
 run "deploy: production without the smoke-test user is refused" nonzero env BACKEND_IMAGE_DIGEST="$D_BACKEND" \
-  FRONTEND_IMAGE_DIGEST="$D_FRONTEND" APP_URL=https://app.example "$scripts/ecs-deploy.sh" production "$SHA"
+  FRONTEND_IMAGE_DIGEST="$D_FRONTEND" APP_URL=https://app.example E2E_SUITE=limited E2E_COMMAND=true \
+  "$scripts/ecs-deploy.sh" production "$SHA"
 expect_output "Production needs the smoke-test user"
+expect_no_call "aws sts"
+done_test
+
+# Production: exactly the read-only journeys. The full suite writes requests with the E2E accounts.
+prod_e2e() {
+  local name="$1"
+  shift
+  run "$name" nonzero env BACKEND_IMAGE_DIGEST="$D_BACKEND" FRONTEND_IMAGE_DIGEST="$D_FRONTEND" \
+    APP_URL=https://app.example SMOKE_TEST_EMAIL=smoke@example.com SMOKE_TEST_PASSWORD=x "$@" \
+    "$scripts/ecs-deploy.sh" production "$SHA"
+}
+new_state; ecs_world
+prod_e2e "end-to-end: production refuses the full (writing) suite before any change" E2E_SUITE=full E2E_COMMAND=true
+expect_output "Production runs exactly the read-only end-to-end journeys"
+expect_no_call "aws sts"
+done_test
+
+new_state; ecs_world
+prod_e2e "end-to-end: production without the read-only journeys is refused"
+expect_output "Production runs exactly the read-only end-to-end journeys"
+expect_no_call "aws sts"
+done_test
+
+new_state; ecs_world
+deploy "end-to-end: an unknown suite name is refused" nonzero E2E_SUITE=everything E2E_COMMAND=true
+expect_output "E2E_SUITE must be full, limited or empty"
+expect_no_call "aws sts"
+done_test
+
+new_state; ecs_world
+deploy "end-to-end: journeys without a suite name are refused" nonzero E2E_COMMAND=true
+expect_output "E2E_COMMAND is set but E2E_SUITE is not"
 expect_no_call "aws sts"
 done_test
 
@@ -671,7 +705,7 @@ done_test
 new_state; ecs_world
 run "deploy: production without APP_URL is refused too" nonzero env BACKEND_IMAGE_DIGEST="$D_BACKEND" \
   FRONTEND_IMAGE_DIGEST="$D_FRONTEND" APP_URL= SMOKE_TEST_EMAIL=smoke@example.com SMOKE_TEST_PASSWORD=x \
-  "$scripts/ecs-deploy.sh" production "$SHA"
+  E2E_SUITE=limited E2E_COMMAND=true "$scripts/ecs-deploy.sh" production "$SHA"
 expect_output "APP_URL must be set"
 expect_no_call "aws sts"
 done_test
