@@ -129,7 +129,8 @@ read and run on its own.
       - An anonymous `/api/users/me` gets 401.
       - The **smoke-test user** signs in and `/api/users/me` returns that user, which exercises the backend
         and the database. The password and the session token never reach a command line or the log.
-   3. **End-to-end journeys, during the bake** (when the environment variable `E2E_SUITE` is set). Playwright
+   3. **End-to-end journeys, during the bake** (environment variable `E2E_SUITE`: optional for staging,
+      **required as `limited` for production**; the script refuses `full` there before any change). Playwright
       ([e2e/](../../e2e/README.md)) drives a real browser and the API through CloudFront, with no AWS
       credentials, for at most `DEPLOY_E2E_TIMEOUT` (600 s):
       - `limited` (production): read-only. The smoke-test user signs in on the page, the main screens load,
@@ -238,8 +239,9 @@ ECR automatically expires only untagged images. Tagged releases remain available
      `E2E_ENGINEER_PASSWORD`, `E2E_MANAGER_PASSWORD`. Without `E2E_SUITE` the deploy skips them.
    - Deployment branches: **Selected branches → `main`**. This also protects publishing, which uses this
      environment.
-2. **Environment `production`:** the same variables from `infra/envs/production` (with `E2E_SUITE` =
-   `limited`: it needs only the smoke-test user), plus:
+2. **Environment `production`:** the same variables from `infra/envs/production`, with `E2E_SUITE` =
+   `limited` (**required**: a production deploy without it, or with `full`, is refused; it needs only the
+   smoke-test user), plus:
    - **Required reviewers:** yourself. Keep "prevent self-review" off while you work alone.
    - Deployment branches: **`main`** only.
 3. **Settings → Secrets and variables → Actions → Variables (repository):**

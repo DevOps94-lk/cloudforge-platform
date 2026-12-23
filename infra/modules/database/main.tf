@@ -22,11 +22,18 @@ ephemeral "random_password" "master" {
   special = false
 }
 
+# Fixed for the life of the instance: a second environment with the same name, destroyed later,
+# gets another snapshot name instead of failing on the existing one.
+resource "random_id" "final_snapshot" {
+  count       = var.final_snapshot ? 1 : 0
+  byte_length = 4
+}
+
 resource "aws_secretsmanager_secret" "password" {
   name        = "${var.name}/database-password"
   description = "Master password of the ${var.name} PostgreSQL database."
-  # Allows a deleted environment to be recreated with the same name after the recovery window.
-  recovery_window_in_days = var.deletion_protection ? 30 : 0
+  # 0 deletes at once, so a destroyed environment can be recreated with the same name right away.
+  recovery_window_in_days = var.secret_recovery_window_days
 }
 
 resource "aws_secretsmanager_secret_version" "password" {
@@ -109,9 +116,10 @@ resource "aws_db_instance" "this" {
   auto_minor_version_upgrade = true
   copy_tags_to_snapshot      = true
 
+  # Three separate safeguards: refuse deletion, and if it is deleted anyway, keep a last snapshot.
   deletion_protection       = var.deletion_protection
-  skip_final_snapshot       = !var.deletion_protection
-  final_snapshot_identifier = var.deletion_protection ? "${var.name}-final" : null
+  skip_final_snapshot       = !var.final_snapshot
+  final_snapshot_identifier = var.final_snapshot ? "${var.name}-final-${random_id.final_snapshot[0].hex}" : null
 
   enabled_cloudwatch_logs_exports = ["postgresql", "upgrade"]
 }

@@ -79,5 +79,8 @@ module "environment" {
   # The end-to-end journey (e2e/) approves a namespace request and waits for its provisioning job.
   mock_provisioning_worker = true
   log_retention_days       = 14
-  deletion_protection      = false
+  # Staging is torn down and recreated (infra/scripts/staging.sh): no safeguards against deletion.
+  deletion_protection         = false
+  database_final_snapshot     = false
+  secret_recovery_window_days = 0
 }

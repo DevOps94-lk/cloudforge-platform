@@ -6,8 +6,10 @@ image_tag = "0123456789abcdef0123456789abcdef01234567"
 # First platform administrator; remove after the first sign-in.
 bootstrap_admin_email = "admin@example.com"
 
-# Only for a temporary test production that you will destroy again (default true):
-# deletion_protection = false
+# Only for a temporary test production that you will destroy again (defaults: true, true, 30):
+# deletion_protection         = false
+# database_final_snapshot     = false
+# secret_recovery_window_days = 0
 
 # Optional custom domain. The certificate must be in us-east-1 (CloudFront requirement).
 # domain_name         = "cloudforge.example.com"

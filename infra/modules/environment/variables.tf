@@ -89,8 +89,21 @@ variable "log_retention_days" {
   default = 30
 }
 
+# Three independent safeguards (all on by default). Turning one off never turns off another.
 variable "deletion_protection" {
-  description = "Protect the database and load balancer from deletion; keep a final DB snapshot."
+  description = "Refuse to delete the database and the load balancer."
   type        = bool
   default     = true
+}
+
+variable "database_final_snapshot" {
+  description = "Take a final database snapshot when the database is deleted."
+  type        = bool
+  default     = true
+}
+
+variable "secret_recovery_window_days" {
+  description = "Days deleted secrets (database password, JWT key, bootstrap admin) can be restored; 0 deletes at once."
+  type        = number
+  default     = 30
 }
