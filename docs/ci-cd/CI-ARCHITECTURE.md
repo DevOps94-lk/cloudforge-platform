@@ -16,7 +16,7 @@ Five GitHub Actions workflows (an index for maintainers: [`.github/workflows/REA
 | [`ci.yml`](../../.github/workflows/ci.yml) | PR to `main`, push to `main`, manual | The entry point: detects changes, runs the backend and frontend jobs and calls reusable check workflows, aggregates them into `ci-required`; on `main` also deploys to staging | **Yes**, through `ci-required` |
 | [`codeql.yml`](../../.github/workflows/codeql.yml) | PR to `main`, push to `main`, weekly, manual | CodeQL SAST for Java and TypeScript, results in Code scanning | **Yes**, for new high/critical alerts (ruleset, see [CodeQL](#codeql)) |
 | [`deploy.yml`](../../.github/workflows/deploy.yml) | Called by `ci.yml` (staging), manual (production promotion, rollback) | Verifies a commit's published images and deploys their digests to an ECS environment; see [CD-ARCHITECTURE.md](CD-ARCHITECTURE.md) | No (runs after merge) |
-| [`security-scheduled.yml`](../../.github/workflows/security-scheduled.yml) | Weekly, manual | Full-history secret scan, full vulnerability scan to Code scanning, online workflow audits | No (alerts and notifications) |
+| [`security-scheduled.yml`](../../.github/workflows/security-scheduled.yml) | Weekly, manual; the Trivy job also on push to `main` | Full-history secret scan, full vulnerability scan to Code scanning, online workflow audits | No (alerts and notifications) |
 | [`scorecard.yml`](../../.github/workflows/scorecard.yml) | Weekly, branch protection change, manual | OpenSSF Scorecard: rates the repository's supply-chain practices, results in Code scanning and on scorecard.dev | No (advisory) |
 
 The backend and frontend jobs run directly in `ci.yml`. The following workflows are reusable. They have only a `workflow_call` trigger, so they never run
@@ -237,7 +237,7 @@ There is no Kubernetes or Helm in the repository.
 | Fixable HIGH/CRITICAL vulnerability, or HIGH/CRITICAL Dockerfile or Terraform misconfiguration, anywhere in the repo | **Blocks** (`trivy`), unless baselined in `.trivyignore.yaml` |
 | Fixable HIGH/CRITICAL vulnerability or a secret in a built image | **Blocks** (`images`), unless baselined in `.trivyignore.yaml` |
 | Image doesn't start or a smoke check fails | **Blocks** (`images`) |
-| Unfixable HIGH/CRITICAL, all MEDIUM/LOW | Reported weekly to Code scanning; not blocking |
+| Unfixable HIGH/CRITICAL, all MEDIUM/LOW | Reported to Code scanning (weekly and after each push to `main`); not blocking |
 | CodeQL alert, high or critical, introduced by the PR | **Blocks** (ruleset *Require code scanning results*); existing alerts don't |
 | Other CodeQL alerts | Reported on the PR and in Code scanning |
 | Workflow misconfiguration (zizmor) or broken workflow (actionlint) | **Blocks** (`workflows`) |
@@ -266,7 +266,8 @@ No `continue-on-error` is used anywhere.
 
 ### Scheduled security
 
-`security-scheduled.yml`, Mondays 04:43 UTC:
+`security-scheduled.yml`, Mondays 04:43 UTC. After every push to `main`, only `dependencies-full` runs, so
+Code scanning shows the Trivy results of the current `main` and alerts close as soon as a fix is merged:
 
 | Job | What it does |
 |---|---|

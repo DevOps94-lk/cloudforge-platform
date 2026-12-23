@@ -1,4 +1,5 @@
-# Weekly deep security checks that are too slow or too broad for every pull request.
+# Weekly deep security checks that are too slow or too broad for every pull request. The full Trivy
+# scan also runs after every push to main, so the Security tab always shows the current main.
 # Independent from PR validation: a finding here never blocks a merge, it opens/updates alerts and
 # fails this run so the owners are notified. See docs/ci-cd/CI-ARCHITECTURE.md#scheduled-security.
 
@@ -7,6 +8,9 @@ name: Scheduled security
 on:
   schedule:
     - cron: "43 4 * * 1" # Mondays 04:43 UTC
+  # Only the Trivy job (dependencies-full); the other jobs stay weekly.
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions: {}
@@ -27,6 +31,7 @@ jobs:
   # gate existed or through history rewrites.
   secrets-full-history:
     name: Secret scan, full history (Gitleaks)
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -60,7 +65,8 @@ jobs:
           fi
 
   # All severities, including unfixed ones, uploaded to code scanning for tracking. The PR gate only
-  # blocks on fixable HIGH/CRITICAL; this run gives the complete picture.
+  # blocks on fixable HIGH/CRITICAL; this run gives the complete picture. Weekly (new advisories
+  # without code changes) and after every push to main (alerts follow merged fixes at once).
   dependencies-full:
     name: Full vulnerability scan (Trivy)
     runs-on: ubuntu-24.04
@@ -91,6 +97,8 @@ jobs:
         uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: trivy-results.sarif
+          # Kept for every trigger: each upload replaces the previous analysis of this category, so
+          # fixed findings close (a new category would leave the old alerts open as duplicates).
           category: trivy-weekly
 
       - name: Fail on fixable HIGH/CRITICAL (same policy as the PR gate)
@@ -104,6 +112,7 @@ jobs:
   # read-only token to query the GitHub API; the PR job runs offline instead.
   workflows-online:
     name: Workflow security, online audits (zizmor)
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
