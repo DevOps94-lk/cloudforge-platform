@@ -134,6 +134,19 @@ data "aws_iam_policy_document" "deploy" {
     )
   }
 
+  # Retry recovery: a re-run that has to roll back a deployment an earlier attempt started learns the
+  # revision it replaced from ECS (the deployment's source service revision → its task definition).
+  # arn:…:service/<cluster>/<service> → arn:…:service-revision/<cluster>/<service>/<id>
+  statement {
+    sid     = "OwnServiceRevisions"
+    actions = ["ecs:DescribeServiceRevisions"]
+    # AWS requires both resource types for this action: the service and its service revisions.
+    resources = concat(
+      var.ecs_service_arns,
+      [for arn in var.ecs_service_arns : "${replace(arn, ":service/", ":service-revision/")}/*"],
+    )
+  }
+
   # Preflight: a deployment alarm already in ALARM would be ignored by ECS for the whole deployment.
   # Scoped to the environment's own alarms (DescribeAlarms supports alarm resources; only composite
   # alarms would need "*").

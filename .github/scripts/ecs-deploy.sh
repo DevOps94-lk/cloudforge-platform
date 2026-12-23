@@ -50,7 +50,8 @@
 #   3. wait until ECS ends both deployments (bake time over, blue stopped)
 #   4. confirm both services run exactly the verified digests
 # A retry (cancelled or re-run) follows a deployment an earlier attempt started through to the end
-# as well, so a release is never reported done while ECS could still roll it back.
+# as well, so a release is never reported done while ECS could still roll it back. If that one has to
+# be rolled back, the revision it replaced comes from ECS (the deployment's source service revision).
 # Any failure moves traffic back: a deployment still baking is stopped with ROLLBACK (traffic returns
 # to blue at once); one that already finished is redeployed with its previous revision, followed to
 # the end and checked. A failed first release goes back to 0 tasks (nothing ran before it). ECS also rolls back by itself (circuit breaker, deployment alarm). Database migrations are NOT rolled back:
@@ -111,6 +112,9 @@ fi
 # Every wait ends before the credentials do. Moving forward may use the budget minus the recovery
 # reserve; moving traffic back may use all of it.
 budget_end=$((SECONDS + time_budget))
+# The image tag Terraform puts in the task definitions it registers (infra/modules/app/ecs.tf): a
+# service whose revision has it has never run a release.
+placeholder_tag="not-deployed-by-terraform"
 forward_limit() {
   local limit="$1" left=$((budget_end - recovery_reserve - SECONDS))
   ((left < limit)) && limit=$left
@@ -210,11 +214,13 @@ wait_for() {
 }
 
 # Per component: previous (task definition before this run), deployment (ARN this run must see
-# through), started (1 when this run started that deployment; empty when an earlier attempt did).
+# through), started (1 when this run started that deployment; empty when an earlier attempt did;
+# "recovered" once rollback learned that attempt's previous revision from ECS).
 # tracked lists components with a deployment, in the order they were started or found.
 # before: the service's deployment ARN before this run changed it, so the new one can be told apart.
 # previous_count: the service's task count before this run; target: its DesiredCount tag (preflight).
-declare -A previous=() deployment=() started=() before=() previous_count=() target=()
+# busy: 1 when the service's current deployment had not ended when this run started (preflight).
+declare -A previous=() deployment=() started=() before=() previous_count=() target=() busy=()
 tracked=()
 bake_minutes=0 # longest bake time of the two services (preflight)
 
@@ -232,12 +238,36 @@ desired_count_target() {
   echo "$count"
 }
 
+# runs_this_release <component> <service-json>: the service's task definition runs this run's image.
+runs_this_release() {
+  local td
+  td=$(aws_call "describe-task-definition (running)" ecs describe-task-definition \
+    --task-definition "$(jq -r '.taskDefinition' <<<"$2")" --output json) || return 1
+  jq -e --arg name "$1" --arg image "$registry/cloudforge-$1@${digest[$1]}" \
+    '[.taskDefinition.containerDefinitions[] | select(.name == $name) | .image] == [$image]' >/dev/null <<<"$td"
+}
+
 # preflight: before any change, refuse what would make the deployment unsafe or unfinishable.
 preflight() {
-  local component service bake names alarms firing
+  local component service bake names alarms firing arn state
   for component in "${components[@]}"; do
     service=$(describe_service "$component") || return 1
     target[$component]=$(desired_count_target "$component") || return 1
+    # A deployment that has not ended yet: an interrupted attempt of this release is followed (in
+    # start_component, manual runs too); anything else must end first, or this run would start a
+    # second deployment on top of it and lose the revision to roll back to.
+    arn=$(jq -r '.currentServiceDeployment // empty' <<<"$service")
+    if [[ -n "$arn" ]]; then
+      state=$(deployment_state "$arn") || return 1
+      case "${state%%$'\t'*}" in
+        PENDING | IN_PROGRESS | STOP_REQUESTED | ROLLBACK_REQUESTED | ROLLBACK_IN_PROGRESS)
+          if ! runs_this_release "$component" "$service"; then
+            echo "::error title=Deployment still running::$cluster/$component is still in deployment $arn (${state%%$'\t'*}) of another version. Wait until it ends (ECS console → service → Deployments), then run again." >&2
+            return 1
+          fi
+          busy[$component]=1 ;;
+      esac
+    fi
     if [[ "$(jq -r '.deploymentConfiguration.strategy // "ROLLING"' <<<"$service")" != BLUE_GREEN ]]; then
       echo "::error title=Not a blue/green service::$cluster/$component does not use the BLUE_GREEN strategy. Apply the environment's Terraform first." >&2
       return 1
@@ -322,15 +352,13 @@ start_component() {
   before[$component]=$(jq -r '.currentServiceDeployment // empty' <<<"$service") || return 1
   previous_count[$component]=$(jq -r '.desiredCount' <<<"$service") || return 1
 
-  # Resume a partially completed run (cancelled or re-run). Manual runs still pick up new Terraform
-  # revisions. A service with 0 tasks is not live, whatever its revision says (a failed first release
-  # goes back to 0 tasks on the new revision).
-  if [[ "$mode" == automatic && "${previous_count[$component]}" != 0 ]]; then
-    td=$(aws_call "describe active task definition" ecs describe-task-definition \
-      --task-definition "${previous[$component]}" --output json) || return 1
-    if jq -e --arg name "$component" --arg image "$image" \
-        '[.taskDefinition.containerDefinitions[] | select(.name == $name) | .image] == [$image]' \
-        >/dev/null <<<"$td"; then
+  # Resume a partially completed run (cancelled or re-run). An attempt of this release that is still
+  # deploying is always followed (preflight: busy), so a re-run never stacks a second deployment on it.
+  # Otherwise only automatic runs resume: a manual run of a live commit deploys it again, which picks
+  # up new Terraform revisions. A service with 0 tasks is not live, whatever its revision says (a
+  # failed first release goes back to 0 tasks on the new revision).
+  if [[ -n "${busy[$component]:-}" || ( "$mode" == automatic && "${previous_count[$component]}" != 0 ) ]]; then
+    if runs_this_release "$component" "$service"; then
       arn=$(jq -r '.currentServiceDeployment // empty' <<<"$service")
       if [[ -n "$arn" ]]; then
         # An earlier attempt started it. It may still be baking and roll back: follow it to the end
@@ -545,6 +573,9 @@ rollback() {
     arn="${deployment[$component]}"
     rc=0
     note=""
+    if [[ -z "${started[$component]}" && -n "$arn" ]] && recover_previous "$component" "$arn"; then
+      started[$component]=recovered
+    fi
     if [[ -n "${started[$component]}" && "${previous_count[$component]:-}" == 0 ]]; then
       rollback_first_release "$component"
       continue
@@ -571,7 +602,7 @@ rollback() {
           # Finished (bake time over, previous tasks gone) or stopped: deploy the previous revision
           # again, as a new blue/green deployment, and follow it to the end.
           if [[ -z "${started[$component]}" ]]; then
-            note="finished in an earlier attempt; this run does not know its previous revision"
+            note="finished in an earlier attempt, and ECS did not name the revision it replaced"
             rc=1
           else
             aws_call "update-service $cluster/$component (rollback)" ecs update-service --cluster "$cluster" \
@@ -602,6 +633,40 @@ rollback() {
     fi
   done
   echo "::warning title=Database not rolled back::Traffic is back on the previous version; database migrations of $tag (if any) stay applied."
+}
+
+# recover_previous <component> <deployment-arn>: an earlier attempt (cancelled or timed out) started
+# this deployment, so this run never saw what ran before it. ECS recorded it: the deployment's source
+# service revision names the task definition it replaced. Its task count is NOT used: once the
+# deployment finished, ECS reports the source scaled down to 0. A first release is recognised by the
+# source running Terraform's placeholder image instead. Sets previous (and previous_count 0 for a
+# first release); fails when ECS does not name exactly one source revision.
+recover_previous() {
+  local component="$1" arn="$2" out src revision td image
+  out=$(aws_call "describe-service-deployments $component (source revision)" ecs describe-service-deployments \
+    --service-deployment-arns "$arn" --output json) || return 1
+  src=$(jq -r '.serviceDeployments[0].sourceServiceRevisions // [] | if length == 1 then .[0].arn // empty else empty end' <<<"$out") || return 1
+  if [[ "$src" != arn:* ]]; then
+    echo "::warning title=Previous revision unknown::ECS names no single source revision for $arn."
+    return 1
+  fi
+  revision=$(aws_call "describe-service-revisions $component" ecs describe-service-revisions \
+    --service-revision-arns "$src" --output json) || return 1
+  td=$(jq -r 'if (.serviceRevisions | length) == 1 then .serviceRevisions[0].taskDefinition // empty else empty end' <<<"$revision") || return 1
+  if [[ "$td" != arn:* ]]; then
+    echo "::warning title=Previous revision unknown::ECS returned no task definition for $src."
+    return 1
+  fi
+  image=$(aws_call "describe-task-definition $td" ecs describe-task-definition --task-definition "$td" --output json \
+    | jq -r --arg name "$component" '[.taskDefinition.containerDefinitions[] | select(.name == $name) | .image] | first // empty') \
+    || return 1
+  previous[$component]="$td"
+  if [[ "$image" == *:"$placeholder_tag" ]]; then
+    previous_count[$component]=0
+    echo "$component: an earlier attempt started the first release (it replaced Terraform's placeholder ${td##*/}), according to ECS"
+  else
+    echo "$component: an earlier attempt replaced ${td##*/}, according to ECS"
+  fi
 }
 
 # rollback_first_release <component>: before this run the service ran 0 tasks (a new environment),
