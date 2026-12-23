@@ -78,5 +78,5 @@ module "environment" {
 
   bootstrap_admin_email = var.bootstrap_admin_email
   log_retention_days    = 90
-  deletion_protection   = true
+  deletion_protection   = var.deletion_protection
 }
