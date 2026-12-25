@@ -26,18 +26,28 @@
 FROM eclipse-temurin:21.0.13.1_2-jdk-noble@sha256:43151467884a80872f6b3683c08969a8d07188ce3d0c357da52bb7e931c350c1 AS build
 WORKDIR /workspace
 
+# Maven Central rate-limits shared CI runners (HTTP 429), and in CI the /root/.m2 cache mount starts
+# empty, so each RUN below may download Maven and the dependencies again. Same protection as the
+# setup-backend action: Maven Resolver retries 6 times, 10 s apart and growing. The wrapper's own
+# download of Maven (a plain wget/curl, no retry) gets up to 5 tries, 10 s … 40 s apart.
+ENV MAVEN_ARGS="-Daether.transport.http.retryHandler.count=6 -Daether.transport.http.retryHandler.interval=10000"
+
 # Wrapper and pom first: this layer and the dependency download only rerun when they change.
 COPY --chmod=0755 mvnw ./
 COPY .mvn/ .mvn/
 COPY pom.xml ./
 RUN --mount=type=cache,target=/root/.m2 \
-    ./mvnw --batch-mode --no-transfer-progress dependency:go-offline
+    for attempt in 1 2 3 4 5; do ./mvnw --version >/dev/null && break; \
+      [ "$attempt" -lt 5 ] || exit 1; sleep $((attempt * 10)); done \
+ && ./mvnw --batch-mode --no-transfer-progress dependency:go-offline
 
 # Source last. Tests are not run here: unit tests and the Testcontainers *IT tests belong in CI
 # (`./mvnw verify`), which needs Docker and must pass before this image is built.
 COPY src/ src/
 RUN --mount=type=cache,target=/root/.m2 \
-    ./mvnw --batch-mode --no-transfer-progress package -DskipTests \
+    for attempt in 1 2 3 4 5; do ./mvnw --version >/dev/null && break; \
+      [ "$attempt" -lt 5 ] || exit 1; sleep $((attempt * 10)); done \
+ && ./mvnw --batch-mode --no-transfer-progress package -DskipTests \
  && cp target/*.jar application.jar \
  && java -Djarmode=tools -jar application.jar extract --layers --destination extracted
 
