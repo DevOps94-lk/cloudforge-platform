@@ -97,6 +97,11 @@ class AuthController {
         }
     }
 
+    /**
+     * Signs a user in. Every attempt counts against the per-client login throttle before the password
+     * is checked, so guessing is slowed down even for accounts that don't exist. On success the
+     * response carries a short-lived access token and sets the HttpOnly refresh cookie.
+     */
     @PostMapping("/login")
     ResponseEntity<TokenResponse> login(@Valid @RequestBody LoginRequest request, HttpServletRequest http) {
         throttle.registerAttempt("login", http.getRemoteAddr());

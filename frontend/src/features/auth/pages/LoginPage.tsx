@@ -1,5 +1,5 @@
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Loader2 } from "lucide-react";
+import { Loader2, LogIn, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { Link, useNavigate, useSearchParams } from "react-router";
@@ -68,10 +68,11 @@ export function LoginPage() {
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="text-lg">
+        <CardTitle className="flex items-center gap-2 text-lg">
+          <ShieldCheck className="size-5 text-primary" aria-hidden />
           <h1>Sign in</h1>
         </CardTitle>
-        <CardDescription>Use your CloudForge account.</CardDescription>
+        <CardDescription>Use your CloudForge account to request and manage cloud resources.</CardDescription>
       </CardHeader>
       <CardContent>
         <form onSubmit={onSubmit} noValidate className="space-y-4">
@@ -84,7 +85,7 @@ export function LoginPage() {
             <Input type="password" autoComplete="current-password" {...form.register("password")} />
           </FormField>
           <Button type="submit" className="w-full" disabled={isSubmitting}>
-            {isSubmitting ? <Loader2 className="animate-spin" aria-hidden /> : null}
+            {isSubmitting ? <Loader2 className="animate-spin" aria-hidden /> : <LogIn aria-hidden />}
             Sign in
           </Button>
         </form>
