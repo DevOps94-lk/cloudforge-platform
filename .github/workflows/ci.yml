@@ -396,8 +396,13 @@ jobs:
     name: Publish images
     needs: [changes, ci-required]
     # Docs- or Terraform-only merges build no image, so nothing is published or deployed.
+    # The result checks are explicit on purpose: without a status function GitHub adds success(),
+    # which also looks at ci-required's own needs, so a correctly skipped job (Terraform, E2E type
+    # check) would silently skip publishing. ci-required already decides which skips are allowed;
+    # !cancelled() keeps a cancelled run from publishing.
     if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      !cancelled() && needs.changes.result == 'success' && needs.ci-required.result == 'success'
+      && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && vars.CD_STAGING_ENABLED == 'true' && needs.changes.outputs.images != '[]'
     permissions:
       contents: read
@@ -408,6 +413,8 @@ jobs:
   deploy-staging:
     name: Deploy to staging
     needs: publish
+    # Explicit for the same reason as publish: deploy exactly when publish succeeded.
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     permissions:
       contents: read
       id-token: write
