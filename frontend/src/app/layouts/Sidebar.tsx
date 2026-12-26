@@ -6,6 +6,7 @@ import { useCurrentUser } from "@/features/auth/auth-context";
 import { cn } from "@/lib/utils/cn";
 
 import { navigationFor } from "../router/navigation";
+import { DeploymentInfo } from "./DeploymentInfo";
 
 interface SidebarProps {
   collapsed?: boolean;
@@ -70,6 +71,7 @@ export function SidebarNav({ collapsed = false, onNavigate }: SidebarProps) {
           </div>
         ))}
       </nav>
+      {collapsed ? null : <DeploymentInfo />}
     </div>
   );
 }
