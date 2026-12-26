@@ -49,11 +49,12 @@ class CloudForgeApplicationIT {
     }
 
     @Test
-    void versionIsPublicAndReportsOnlyTheBuildRevision() throws Exception {
+    void versionIsPublicAndReportsOnlyTheBuildRevisionAndStartTime() throws Exception {
         mockMvc.perform(get("/api/version"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.revision").value("unknown"))
-                .andExpect(jsonPath("$.length()").value(1));
+                .andExpect(jsonPath("$.startedAt").isString())
+                .andExpect(jsonPath("$.length()").value(2));
     }
 
     @Test

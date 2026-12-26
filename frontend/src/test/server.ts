@@ -19,6 +19,9 @@ export const server = setupServer(
   // The shell polls these on every signed-in page.
   http.get(apiUrl("/notifications/unread-count"), () => HttpResponse.json({ unread: 0 })),
   http.get(apiUrl("/notifications"), () => HttpResponse.json(EMPTY_PAGE)),
+  // The sidebar's deployed-version panel.
+  http.get(apiUrl("/version"), () => HttpResponse.json({ revision: "unknown", startedAt: "2026-12-26T09:30:00Z" })),
+  http.get("/version.json", () => HttpResponse.json({ revision: "unknown" })),
   // The overview's counters and lists, which tests landing on "/" render without caring about.
   // Tests that check these lists register their own handlers (server.use takes precedence).
   http.get(apiUrl("/requests"), () => HttpResponse.json(EMPTY_PAGE)),
