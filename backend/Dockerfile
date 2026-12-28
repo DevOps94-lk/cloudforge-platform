@@ -23,7 +23,7 @@
 # ---------------------------------------------------------------------------------------------------
 # Stage 1: build the jar and extract its layers
 # ---------------------------------------------------------------------------------------------------
-FROM eclipse-temurin:21.0.13.1_2-jdk-noble@sha256:43151467884a80872f6b3683c08969a8d07188ce3d0c357da52bb7e931c350c1 AS build
+FROM eclipse-temurin:21.0.13.1_2-jdk-noble@sha256:94b1944cddd1829ecf6adec6f7b0dd9eb8727320d91309cf053ee9429baf5630 AS build
 WORKDIR /workspace
 
 # Maven Central rate-limits shared CI runners (HTTP 429), and in CI the /root/.m2 cache mount starts
@@ -57,7 +57,7 @@ RUN --mount=type=cache,target=/root/.m2 \
 # The stock Temurin JRE image leaves out jdk.random, which RandomGenerator.getDefault() (used by the
 # provisioning RetryPolicy) needs. This runtime is the stock JRE module set plus jdk.random, minus the
 # remote debugger agent. It does not depend on the build stage, so code changes never rerun it.
-FROM eclipse-temurin:21.0.13.1_2-jdk-noble@sha256:43151467884a80872f6b3683c08969a8d07188ce3d0c357da52bb7e931c350c1 AS jre
+FROM eclipse-temurin:21.0.13.1_2-jdk-noble@sha256:94b1944cddd1829ecf6adec6f7b0dd9eb8727320d91309cf053ee9429baf5630 AS jre
 RUN jlink \
       --add-modules java.se,jdk.random,jdk.unsupported,jdk.crypto.ec,jdk.crypto.cryptoki,jdk.charsets,jdk.localedata,jdk.zipfs,jdk.naming.dns,jdk.net,jdk.security.auth,jdk.security.jgss,jdk.management,jdk.management.agent,jdk.management.jfr,jdk.jfr,jdk.httpserver,jdk.nio.mapmode \
       --strip-debug \
